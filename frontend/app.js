@@ -29,7 +29,7 @@ const DISPLAY_KEY = "sgbus_display_name";
 //   PATCH  → bug fixes & small tweaks (bumped on most pushes)
 // Bump this on every push and keep the <span id="stg-version-val"> in
 // index.html in sync.
-const APP_VERSION = "1.2.67";
+const APP_VERSION = "1.2.69";
 
 const POPULAR = [
   { code: "83139", description: "Bedok Int" },
@@ -474,8 +474,9 @@ function openSheet() {
       $("profile-meta").textContent =
         `${me.favourite_count} stops · ${me.journey_count} routes · joined ${since}${via}`;
       // Google accounts have no password to change.
-      document.querySelector(".pw-change")
+      document.querySelector(".pw-change:not(.delete-acct)")
         ?.classList.toggle("hidden", me.auth_provider === "google");
+      $("del-pw-field")?.classList.toggle("hidden", me.auth_provider === "google");
     })
     .catch(() => {});
   loadNotifications();
@@ -612,6 +613,25 @@ $("logout-btn").addEventListener("click", async () => {
   closeSheet();
   loadNotifications();   // keep the bell — guests see notifications too
   toast("Logged out");
+});
+
+// Delete account (Play Store requirement: in-app account deletion).
+$("del-account-btn")?.addEventListener("click", async () => {
+  const err = $("del-error");
+  hide(err);
+  if ($("del-confirm").value.trim().toUpperCase() !== "DELETE") { err.textContent = "Type DELETE to confirm."; show(err); return; }
+  const btn = $("del-account-btn");
+  btn.disabled = true;
+  try {
+    await api("/api/auth/delete-account", { method: "POST", body: JSON.stringify({ confirm: "DELETE", password: $("del-password").value || null }) });
+    $("del-password").value = ""; $("del-confirm").value = "";
+    try { localStorage.removeItem(favKey()); } catch {}
+    clearAuth();
+    closeSheet();
+    toast("Your account and saved items have been deleted");
+  } catch (e) {
+    err.textContent = e.message; show(err);
+  } finally { btn.disabled = false; }
 });
 
 // ── Notifications ──────────────────────────────────────────────────────────────

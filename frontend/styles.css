@@ -3190,3 +3190,12 @@ button.cp-ac-item { width: 100%; border: none; border-bottom: 1px solid var(--li
   background: rgba(59,130,246,.12); border: 1px solid rgba(59,130,246,.25);
 }
 .rain-note.hidden { display: none; }
+
+/* Delete account (account sheet) */
+.delete-acct summary { color: var(--bad); }
+.delete-acct-body { padding: .4rem 0 .2rem; }
+.delete-acct-body p { font-size: .8rem; color: var(--ink-2); line-height: 1.5; margin: 0 0 .6rem; }
+.bigbtn.danger { background: var(--bad); color: #fff; border-color: var(--bad); }
+
+.stg-link { color: inherit; text-decoration: none; }
+.delete-acct { margin-top: 1.1rem; }

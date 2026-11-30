@@ -37,7 +37,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from config import GOOGLE_CLIENT_ID
-from database import User, UserFavourite, UserSession, MonitoredStop, SavedJourney, get_db
+from database import (Feedback, MonitoredStop, SavedCarpark, SavedJourney, SavedStation, User,
+                      UserFavourite, UserSession, get_db)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -448,6 +449,39 @@ def change_password(
     ).delete()
     db.commit()
     return {"status": "ok"}
+
+
+class DeleteAccount(BaseModel):
+    confirm: str = pydantic.Field(..., max_length=20)          # must be "DELETE"
+    password: str | None = pydantic.Field(None, max_length=128)  # password accounts only
+
+
+@router.post("/auth/delete-account")
+def delete_account(
+    body: DeleteAccount,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Permanently delete the signed-in account and everything saved to it
+    (stops, stations, carparks, journeys, sessions). Feedback already sent is
+    kept but no longer linked to the username. Required by Google Play for
+    apps that let people create accounts."""
+    _throttle(request, user.username, account_scope=True)
+    if body.confirm.strip().upper() != "DELETE":
+        raise HTTPException(status_code=400, detail='Type DELETE to confirm.')
+    if user.is_admin:
+        raise HTTPException(status_code=400, detail="The admin account can't be deleted here.")
+    if (user.auth_provider or "password") != "google" and not verify_password(body.password or "", user.password_hash):
+        raise HTTPException(status_code=401, detail="Password is wrong.")
+    uid, uname = user.id, user.username
+    for model in (UserFavourite, SavedJourney, SavedCarpark, SavedStation, UserSession):
+        db.query(model).filter(model.user_id == uid).delete(synchronize_session=False)
+    db.query(Feedback).filter(Feedback.username == uname).update({Feedback.username: None}, synchronize_session=False)
+    db.delete(user)
+    db.commit()
+    logger.info("Account deleted: id=%s", uid)
+    return {"status": "deleted"}
 
 
 class ChangeDisplayName(BaseModel):

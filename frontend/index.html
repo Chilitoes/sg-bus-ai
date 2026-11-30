@@ -19,7 +19,7 @@
   <link rel="preconnect" href="https://b.basemaps.cartocdn.com" />
   <link rel="preconnect" href="https://c.basemaps.cartocdn.com" />
   <link rel="preconnect" href="https://d.basemaps.cartocdn.com" />
-  <link rel="stylesheet" href="styles.css?v=1.2.67" />
+  <link rel="stylesheet" href="styles.css?v=1.2.69" />
   <link rel="preconnect" href="https://unpkg.com" />
   <link rel="preload" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" as="script" crossorigin="anonymous" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" />
@@ -833,8 +833,12 @@
           </button>
           <div class="stg-row stg-row-sep">
             <span class="stg-row-label">Version</span>
-            <span class="stg-row-val" id="stg-version-val">1.2.67</span>
+            <span class="stg-row-val" id="stg-version-val">1.2.69</span>
           </div>
+          <a class="stg-row stg-row-sep stg-row-btn stg-link" href="privacy.html">
+            <span class="stg-row-label">Privacy policy</span>
+            <span class="stg-row-val">›</span>
+          </a>
           <div class="stg-row stg-row-sep">
             <span class="stg-row-label">Screen</span>
             <span class="stg-row-val stg-screen" id="stg-screen-val"></span>
@@ -1052,6 +1056,22 @@
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
       Log out
     </button>
+    <details class="pw-change delete-acct">
+      <summary>Delete account</summary>
+      <div class="delete-acct-body">
+        <p>This permanently deletes your account and everything saved to it: bus stops, MRT stations, carparks and routes. It can't be undone.</p>
+        <label class="field" id="del-pw-field">
+          <span>Password</span>
+          <input id="del-password" type="password" autocomplete="current-password" />
+        </label>
+        <label class="field">
+          <span>Type DELETE to confirm</span>
+          <input id="del-confirm" type="text" autocapitalize="characters" autocomplete="off" spellcheck="false" />
+        </label>
+        <p id="del-error" class="error-note hidden"></p>
+        <button id="del-account-btn" class="bigbtn danger" type="button">Delete my account</button>
+      </div>
+    </details>
   </div>
 </div>
 
@@ -1149,9 +1169,9 @@
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"></script>
-<script src="app.js?v=1.2.67"></script>
-<script src="live-buses.js?v=1.2.67"></script>
-<script src="trees.js?v=1.2.67"></script>
-<script src="weather.js?v=1.2.67"></script>
+<script src="app.js?v=1.2.69"></script>
+<script src="live-buses.js?v=1.2.69"></script>
+<script src="trees.js?v=1.2.69"></script>
+<script src="weather.js?v=1.2.69"></script>
 </body>
 </html>
