@@ -237,9 +237,11 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
 .chips-row {
   display: flex; gap: .5rem; overflow-x: auto;
   padding: .45rem .5rem .25rem 0; scrollbar-width: none;
-  -webkit-mask-image: linear-gradient(to right, black 93%, transparent 100%);
-  mask-image: linear-gradient(to right, black 93%, transparent 100%);
 }
+/* Fades only where there's more to scroll to (set in app.js), so a clipped chip reads as "more this way". */
+.chips-row.more-r { -webkit-mask-image: linear-gradient(to right, black 82%, transparent); mask-image: linear-gradient(to right, black 82%, transparent); }
+.chips-row.more-l { -webkit-mask-image: linear-gradient(to right, transparent, black 18%); mask-image: linear-gradient(to right, transparent, black 18%); }
+.chips-row.more-l.more-r { -webkit-mask-image: linear-gradient(to right, transparent, black 18%, black 82%, transparent); mask-image: linear-gradient(to right, transparent, black 18%, black 82%, transparent); }
 .chips-row::-webkit-scrollbar { display: none; }
 .chip {
   flex-shrink: 0; display: inline-flex; align-items: center; gap: .4rem;
@@ -3199,3 +3201,22 @@ button.cp-ac-item { width: 100%; border: none; border-bottom: 1px solid var(--li
 
 .stg-link { color: inherit; text-decoration: none; }
 .delete-acct { margin-top: 1.1rem; }
+
+/* Map still loading: a soft shimmer with a label, gone once the first tiles have drawn. */
+.sg-gl.sg-loading::after {
+  content: "Loading map…"; position: absolute; inset: 0; z-index: 2; pointer-events: none;
+  display: flex; align-items: flex-start; justify-content: center; padding-top: 28vh;
+  font: 600 .82rem/1 inherit; color: var(--ink-2); letter-spacing: .02em;
+  background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,.45) 50%, transparent 70%) 0 0 / 250% 100%, var(--bg);
+  animation: sg-shimmer 1.4s linear infinite;
+}
+@keyframes sg-shimmer { to { background-position: -250% 0, 0 0; } }
+@media (prefers-reduced-motion: reduce) { .sg-gl.sg-loading::after { animation: none; } }
+
+/* Points people at "Can I make it?", which opens from any bus row. */
+.rows-tip { display: flex; align-items: center; gap: .4rem; margin: .2rem 0 .55rem; font-size: .76rem; color: var(--ink-3); }
+@media (hover: hover) {
+  .svc-head { position: relative; }
+  .svc-head:hover::after { content: "Can I make it? ›"; position: absolute; right: 3.2rem; top: .55rem;
+    font-size: .72rem; font-weight: 600; color: var(--accent); background: var(--accent-soft); padding: .25rem .55rem; border-radius: 999px; pointer-events: none; }
+}

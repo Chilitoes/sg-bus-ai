@@ -19,7 +19,7 @@
   <link rel="preconnect" href="https://b.basemaps.cartocdn.com" />
   <link rel="preconnect" href="https://c.basemaps.cartocdn.com" />
   <link rel="preconnect" href="https://d.basemaps.cartocdn.com" />
-  <link rel="stylesheet" href="styles.css?v=1.2.69" />
+  <link rel="stylesheet" href="styles.css?v=1.2.71" />
   <link rel="preconnect" href="https://unpkg.com" />
   <link rel="preload" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" as="script" crossorigin="anonymous" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" />
@@ -179,7 +179,8 @@
 
         <div id="arrivals-error" class="error-note hidden"></div>
         <div id="live-strip" class="live-strip hidden" aria-label="Buses coming up, by arrival time"></div>
-        <div id="rows" class="rows svc-list"></div>
+        <p class="rows-tip"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>Tap a bus to see if you'll make it</p>
+<div id="rows" class="rows svc-list"></div>
         <p id="no-services" class="empty hidden">No buses serving this stop right now.</p>
 
         <!-- Stats / About / Legend — grouped accordion -->
@@ -833,10 +834,14 @@
           </button>
           <div class="stg-row stg-row-sep">
             <span class="stg-row-label">Version</span>
-            <span class="stg-row-val" id="stg-version-val">1.2.69</span>
+            <span class="stg-row-val" id="stg-version-val">1.2.71</span>
           </div>
           <a class="stg-row stg-row-sep stg-row-btn stg-link" href="privacy.html">
             <span class="stg-row-label">Privacy policy</span>
+            <span class="stg-row-val">›</span>
+          </a>
+          <a class="stg-row stg-row-sep stg-row-btn stg-link" href="/apps/">
+            <span class="stg-row-label">More apps by Alston</span>
             <span class="stg-row-val">›</span>
           </a>
           <div class="stg-row stg-row-sep">
@@ -1169,9 +1174,9 @@
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"></script>
-<script src="app.js?v=1.2.69"></script>
-<script src="live-buses.js?v=1.2.69"></script>
-<script src="trees.js?v=1.2.69"></script>
-<script src="weather.js?v=1.2.69"></script>
+<script src="app.js?v=1.2.71"></script>
+<script src="live-buses.js?v=1.2.71"></script>
+<script src="trees.js?v=1.2.71"></script>
+<script src="weather.js?v=1.2.71"></script>
 </body>
 </html>

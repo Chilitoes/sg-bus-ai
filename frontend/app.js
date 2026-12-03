@@ -29,7 +29,7 @@ const DISPLAY_KEY = "sgbus_display_name";
 //   PATCH  → bug fixes & small tweaks (bumped on most pushes)
 // Bump this on every push and keep the <span id="stg-version-val"> in
 // index.html in sync.
-const APP_VERSION = "1.2.69";
+const APP_VERSION = "1.2.71";
 
 const POPULAR = [
   { code: "83139", description: "Bedok Int" },
@@ -737,6 +737,17 @@ document.addEventListener("visibilitychange", () => {
 function maybeShowNotifPopup(items) {
   if (_notifPopupAttempted) return;                 // app-open only, not on every reload
   if (!items || !items.length) return;
+  // First visit on this device: everything is "new", so pop nothing; just note where we are so
+  // later notifications (and later promotions) still pop up once.
+  if (localStorage.getItem(NOTIF_POPUP_KEY) === null && localStorage.getItem(NOTIF_PROMOTE_KEY) === null) {
+    _notifPopupAttempted = true;
+    const newestPromo = Math.max(0, ...items.filter((n) => n.popup_at).map((n) => new Date(n.popup_at + "Z").getTime()));
+    try {
+      localStorage.setItem(NOTIF_POPUP_KEY, String(Math.max(...items.map((n) => Number(n.id)))));
+      localStorage.setItem(NOTIF_PROMOTE_KEY, String(newestPromo || Date.now()));
+    } catch (e) { /* storage disabled */ }
+    return;
+  }
   const el = $("notif-popup");
   const guide = $("a2hs-guide");
   if (!el || !el.classList.contains("hidden")) return;        // already open
@@ -1052,6 +1063,7 @@ function renderChips() {
         </div>`).join("")}
       </div>
       </div>`).join("");
+  requestAnimationFrame(_syncChipFades);
 }
 $("chips-area").addEventListener("click", (e) => {
   const del = e.target.closest(".chip-del");
@@ -2816,6 +2828,22 @@ $("mim-sheet").addEventListener("click", (ev) => {
   if (ev.target.closest("[data-mim-alert]")) { toggleAlert(M.stop, M.svc); _mimRenderMore(); }
 });
 
+// Sideways chip rows: fade the edge that has more chips past it, and let a mouse wheel scroll them.
+function _chipFades(row) {
+  row.classList.toggle("more-l", row.scrollLeft > 2);
+  row.classList.toggle("more-r", row.scrollLeft + row.clientWidth < row.scrollWidth - 2);
+}
+function _syncChipFades() { document.querySelectorAll(".chips-row").forEach(_chipFades); }
+document.addEventListener("scroll", (e) => { if (e.target.classList?.contains("chips-row")) _chipFades(e.target); }, true);
+document.addEventListener("wheel", (e) => {
+  const row = e.target.closest?.(".chips-row");
+  if (!row || Math.abs(e.deltaX) > Math.abs(e.deltaY) || row.scrollWidth <= row.clientWidth) return;
+  row.scrollLeft += e.deltaY; e.preventDefault();
+}, { passive: false });
+addEventListener("resize", _syncChipFades);
+// The rows are often laid out while the sheet is hidden; check again whenever they get a real size.
+if (window.ResizeObserver) new ResizeObserver(_syncChipFades).observe($("chips-area"));
+
 async function loadStop(code) {
   code = String(code).trim();
   if (!code) return;
@@ -2852,6 +2880,14 @@ async function loadStop(code) {
     S.stats = stats;
     $("stop-name").textContent = info?.description || "Bus stop";
     $("stop-road").textContent = info?.road_name || "";
+    // A stop opened from search may be nowhere near the pins on the map: fly there and pin its neighbours.
+    if (info?.latitude && !_arrPinStore.has(code) && _arrMap) {
+      _arrMap.panTo([info.latitude, info.longitude], { animate: true, duration: 0.5 });
+      api(`/api/stops/nearby?lat=${info.latitude}&lng=${info.longitude}&limit=20`)
+        .catch(() => localNearby(info.latitude, info.longitude, 20))
+        .then((d) => { _arrAddPins(d.results || []); if (S.stop === code) _arrHighlightPin(code); })
+        .catch(() => {});
+    }
     renderArrivals(arrivals);
     show($("stats-details"));
     prepareStats(stats);
@@ -2959,11 +2995,17 @@ function renderCharts(stats) {
   if (acc && acc.samples >= 50) {
     $("acc-lta").textContent = `${acc.lta_pct}%`;
     $("acc-ai").textContent  = `${acc.ai_pct}%`;
+    // The headline only credits the AI when both measures agree: it lands within a minute more often
+    // AND its average error is no worse. Otherwise it says so plainly.
     const d = acc.delta_pct;
-    const sign = d >= 0 ? "+" : "";
-    $("acc-delta").textContent = `${sign}${d}% more accurate with AI`;
-    $("acc-delta").style.background = d >= 0 ? "" : "var(--bad-soft)";
-    $("acc-delta").style.color      = d >= 0 ? "" : "var(--bad)";
+    const maeGain = acc.lta_mae_sec != null && acc.ai_mae_sec != null ? acc.lta_mae_sec - acc.ai_mae_sec : null;
+    let verdict, tone;
+    if (d >= 1 && (maeGain == null || maeGain >= 0)) { verdict = `AI is within a minute ${d}% more often`; tone = "good"; }
+    else if (d <= -1 && (maeGain == null || maeGain <= 0)) { verdict = "LTA's estimate does better at this stop"; tone = "bad"; }
+    else { verdict = "AI and LTA are about level at this stop"; tone = "even"; }
+    $("acc-delta").textContent = verdict;
+    $("acc-delta").style.background = tone === "bad" ? "var(--bad-soft)" : tone === "even" ? "var(--surface-2)" : "";
+    $("acc-delta").style.color      = tone === "bad" ? "var(--bad)" : tone === "even" ? "var(--ink-2)" : "";
     // Average error in seconds — a fairer read than the ±1 min hit-rate,
     // which can look flat even when the AI is meaningfully closer.
     const maeEl = $("acc-mae");
@@ -5041,6 +5083,11 @@ class GLMap {
     this._ready = false;
     this._gl.on("style.load", () => { this._ready = true; this._lines.forEach((l) => this._drawLine(l)); });
     el.classList.add("sg-gl");
+    // Tiles can take a few seconds on a slow connection: show that the map is coming, not an empty canvas.
+    el.classList.add("sg-loading");
+    const loaded = () => el.classList.remove("sg-loading");
+    this._gl.once("load", loaded);
+    setTimeout(loaded, 20000);
     _sgGLMaps.add(this);
   }
   setView(ll, z) { this._gl.jumpTo({ center: _toLngLat(ll), zoom: (z ?? this.getZoom()) - 1 }); return this; }

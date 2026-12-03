@@ -132,6 +132,9 @@
         }
       }
     }
+    // Parks and woods: gather every candidate first, then thin them evenly to the budget, so a big
+    // wood (MacRitchie) gets a lighter forest everywhere instead of one full tile and bare tiles beside it.
+    const cand = [];
     for (const f of feats) {
       const sp = SPACING(f.properties);
       if (!sp) continue;
@@ -150,12 +153,15 @@
             const x = (gx + 0.15 + 0.7 * r1) * sp, y = (gy + 0.15 + 0.7 * r2) * sp;
             if (!inRing(x, y, rings[0]) || rings.slice(1).some((h) => inRing(x, y, h)) || wet(x, y) || !clear(x, y, 2.5)) continue;
             seen.add(key);
-            out.push({ x, y, s: 0.75 + 0.55 * hash(gx + 11, gy - 5), r: r1 * Math.PI * 2, c: r2 });
-            if (out.length >= MAX_TREES) return out;
+            cand.push({ x, y, s: 0.75 + 0.55 * hash(gx + 11, gy - 5), r: r1 * Math.PI * 2, c: r2, k: hash(gx * 3 + 1, gy * 5 + 7) });
+            if (cand.length >= MAX_TREES * 10) break;
           }
         }
       }
     }
+    const room = Math.max(0, MAX_TREES - out.length);
+    const keep = cand.length > room ? room / cand.length : 1;
+    for (const t of cand) if (t.k < keep) out.push(t);
     return out;
   }
 
