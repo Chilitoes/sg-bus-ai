@@ -29,7 +29,7 @@ const DISPLAY_KEY = "sgbus_display_name";
 //   PATCH  → bug fixes & small tweaks (bumped on most pushes)
 // Bump this on every push and keep the <span id="stg-version-val"> in
 // index.html in sync.
-const APP_VERSION = "1.2.71";
+const APP_VERSION = "1.2.72";
 
 const POPULAR = [
   { code: "83139", description: "Bedok Int" },
@@ -1481,16 +1481,21 @@ document.querySelectorAll(".cp-bus-stop-btn").forEach((btn) => {
 // ── Search + autocomplete ─────────────────────────────────
 const input = $("stop-input");
 
-function hideAc() { hide($("autocomplete")); $("autocomplete").innerHTML = ""; }
+// acSeq invalidates a search still waiting on its timer or the network, so a
+// late result can't reopen the list after a stop has been picked.
+let acSeq = 0;
+function hideAc() { acSeq++; clearTimeout(S.acTmr); hide($("autocomplete")); $("autocomplete").innerHTML = ""; }
 
 async function runAc(q) {
   if (!q || q.length < 2) { hideAc(); return; }
+  const seq = ++acSeq;
   try {
     const isSvcNum = /^\d{1,3}[A-Z]?$/i.test(q.trim());
     const [stopsData, places] = await Promise.all([
       api(`/api/stops/search?q=${encodeURIComponent(q)}&limit=6`).catch(() => localStopSearch(q, 6)),
       q.length >= 3 ? oneMapSearch(q) : Promise.resolve([]),
     ]);
+    if (seq !== acSeq) return;
     const box = $("autocomplete");
     let html = "";
 
@@ -1530,7 +1535,7 @@ async function runAc(q) {
 
     box.innerHTML = html || `<div class="ac-empty">No results for "${esc(q)}".</div>`;
     show(box);
-  } catch { hideAc(); }
+  } catch { if (seq === acSeq) hideAc(); }
 }
 
 input.addEventListener("input", () => {
@@ -1542,7 +1547,9 @@ input.addEventListener("input", () => {
 input.addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     const v = input.value.trim();
-    if (/^\d{5}$/.test(v)) { loadStop(v); input.blur(); }
+    const first = $("autocomplete").querySelector(".ac-item");
+    if (/^\d{5}$/.test(v)) { input.value = ""; hide($("search-clear")); loadStop(v); input.blur(); }
+    else if (first && !$("autocomplete").classList.contains("hidden")) { first.click(); return; }
     hideAc();
   }
   if (e.key === "Escape") hideAc();
