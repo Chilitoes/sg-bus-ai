@@ -29,13 +29,14 @@ const DISPLAY_KEY = "sgbus_display_name";
 //   PATCH  → bug fixes & small tweaks (bumped on most pushes)
 // Bump this on every push and keep the <span id="stg-version-val"> in
 // index.html in sync.
-const APP_VERSION = "1.2.72";
+const APP_VERSION = "1.2.73";
 
 const POPULAR = [
-  { code: "83139", description: "Bedok Int" },
+  // Names as LTA has them (check with /api/stops/search?q=<code> before adding one).
+  { code: "84009", description: "Bedok Int" },
   { code: "01012", description: "Hotel Grand Pacific" },
-  { code: "03222", description: "Raffles Place" },
-  { code: "09022", description: "Orchard Stn" },
+  { code: "03031", description: "Raffles Pl Stn Exit F" },
+  { code: "09022", description: "Orchard Stn Exit 13" },
 ];
 
 // Journey planner (Plan tab) is archived: hidden from the nav, the Saved
@@ -1062,10 +1063,13 @@ function renderChips() {
           ${deletable ? `<button class="chip-del" data-del="${esc(f.code)}" aria-label="Remove">×</button>` : ""}
         </div>`).join("")}
       </div>
+      <button class="chips-more" type="button" aria-label="More" tabindex="-1">›</button>
       </div>`).join("");
   requestAnimationFrame(_syncChipFades);
 }
 $("chips-area").addEventListener("click", (e) => {
+  const more = e.target.closest(".chips-more");
+  if (more) { const row = more.parentElement.querySelector(".chips-row"); row.scrollBy({ left: row.clientWidth * 0.7, behavior: "smooth" }); return; }
   const del = e.target.closest(".chip-del");
   if (del) { removeRecent(del.dataset.del); return; }
   const chip = e.target.closest(".chip");
@@ -1092,6 +1096,12 @@ function switchView(name) {
     try { last = localStorage.getItem(MAP_MODE_KEY); } catch {}
     name = _isMapView(last) ? last : "arrivals";
   }
+  // Switching Bus / MRT / Parking keeps the map where you were looking (each mode has its own map).
+  _carryCam = null;
+  if (_isMapView(S.view) && _isMapView(name) && S.view !== name) {
+    const from = _modeMap(S.view);
+    if (from) { const c = from.getCenter(); _carryCam = { lat: c.lat, lng: c.lng, zoom: from.getZoom() }; }
+  }
   S.view = name;
   const mapMode = _isMapView(name);
   if (mapMode) { try { localStorage.setItem(MAP_MODE_KEY, name); } catch {} }
@@ -1111,7 +1121,17 @@ function switchView(name) {
   if (name === "checkpoint") loadCheckpoint();
   if (name === "carpark") { _cpInit(); _cpLoadSaved(); }
   if (name === "mrt") { _mrtInit(); _mrtLoadSaved(); }
+  // A map that already exists jumps to the carried view; a new one is created there (see _cpInit/_mrtInit).
+  const to = _carryCam && _modeMap(name);
+  if (to) {
+    to.setView([_carryCam.lat, _carryCam.lng], _carryCam.zoom);
+    if (name === "carpark" && !CP.busy) _cpLoadNearby(_carryCam.lat, _carryCam.lng);
+    if (name === "mrt" && !MRT.busy) _mrtLoadNearby(_carryCam.lat, _carryCam.lng);
+    _carryCam = null;
+  }
 }
+let _carryCam = null;
+function _modeMap(n) { return n === "arrivals" ? _arrMap : n === "mrt" ? _mrtMap : n === "carpark" ? _cpMap : null; }
 document.querySelectorAll(".nav-item").forEach((b) =>
   b.addEventListener("click", () => switchView(b.dataset.view)));
 // Mode switch under each map view's search bar.
@@ -4524,14 +4544,19 @@ let _backendChecking = false;
 async function checkBackend() {
   if (_backendChecking) return !_backendDown;
   _backendChecking = true;
-  let ok = false;
-  try {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 6000);
-    const r = await fetch(API_BASE + "/api/health", { signal: ctrl.signal, cache: "no-store" });
-    clearTimeout(t);
-    ok = r.ok;
-  } catch { ok = false; }
+  const probe = async (ms) => {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), ms);
+      const r = await fetch(API_BASE + "/api/health", { signal: ctrl.signal, cache: "no-store" });
+      clearTimeout(t);
+      return r.ok;
+    } catch { return false; }
+  };
+  let ok = await probe(6000);
+  // The first connection through the tunnel can be slow or drop once (seen on a cold first load),
+  // so a second, more patient probe must fail too before the full-screen page goes up.
+  if (!ok && !_backendDown) { await new Promise((res) => setTimeout(res, 1500)); ok = await probe(10000); }
   _backendChecking = false;
   setBackendStatus(ok);
   return ok;
@@ -6107,12 +6132,13 @@ function _cpInit() {
   if (_cpMap) { setTimeout(() => _cpMap.invalidateSize(), 60); return; }
   if (!_leafletReady()) { _whenLeaflet(_cpInit); return; }
   if (_cpMapP) return;
-  _cpMapP = _sgCreateMap($("cp-map"), _arrUserLL ? [_arrUserLL.lat, _arrUserLL.lng] : SG_CENTER, 16).then((m) => {
+  const cam = _carryCam; _carryCam = null;
+  _cpMapP = _sgCreateMap($("cp-map"), cam ? [cam.lat, cam.lng] : _arrUserLL ? [_arrUserLL.lat, _arrUserLL.lng] : SG_CENTER, cam ? cam.zoom : 16).then((m) => {
     _cpMap = m;
     _sgTiltBtn("view-carpark", () => _cpMap);
     setTimeout(() => _cpMap.invalidateSize(), 60);
     CP.items.forEach((cp) => _cpPutPin(cp));   // anything loaded (e.g. saved) before the map
-    _cpLocate(false);
+    if (cam) _cpLoadNearby(cam.lat, cam.lng); else _cpLocate(false);
   });
 }
 
@@ -6469,7 +6495,8 @@ function _mrtInit() {
   if (_mrtMap) { setTimeout(() => _mrtMap.invalidateSize(), 60); return; }
   if (!_leafletReady()) { _whenLeaflet(_mrtInit); return; }
   if (_mrtMapP) return;
-  _mrtMapP = _sgCreateMap($("mrt-map"), _arrUserLL ? [_arrUserLL.lat, _arrUserLL.lng] : SG_CENTER, 15).then((m) => {
+  const cam = _carryCam; _carryCam = null;
+  _mrtMapP = _sgCreateMap($("mrt-map"), cam ? [cam.lat, cam.lng] : _arrUserLL ? [_arrUserLL.lat, _arrUserLL.lng] : SG_CENTER, cam ? cam.zoom : 15).then((m) => {
     _mrtMap = m;
     _sgTiltBtn("view-mrt", () => _mrtMap);
     setTimeout(() => _mrtMap.invalidateSize(), 60);
@@ -6478,7 +6505,7 @@ function _mrtInit() {
       pin.on("click", () => _mrtOpen(st.name));
       MRT.pins.set(st.name, pin);
     })).catch(() => {});
-    _mrtLocate(false);
+    if (cam) _mrtLoadNearby(cam.lat, cam.lng); else _mrtLocate(false);
   });
 }
 

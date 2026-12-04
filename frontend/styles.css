@@ -227,6 +227,14 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
 /* ── Chips ───────────────────────────────────────────── */
 .chips-area { margin-bottom: 1.1rem; }
 .chips-group + .chips-group { margin-top: .7rem; }
+/* A plain "there's more this way" button while chips are cut off on the right (the fade alone read as clipping). */
+.chips-group { position: relative; }
+.chips-more {
+  display: none; position: absolute; right: 0; bottom: .3rem; width: 30px; height: 30px; padding: 0;
+  border: 0; border-radius: 50%; background: var(--surface); color: var(--ink);
+  font-size: 1.15rem; line-height: 1; box-shadow: 0 2px 10px rgba(0, 0, 0, .16); cursor: pointer;
+}
+.chips-group:has(.chips-row.more-r) .chips-more { display: grid; place-items: center; }
 .chips-label {
   font-size: .68rem; font-weight: 700; letter-spacing: .09em;
   text-transform: uppercase; color: var(--accent);
