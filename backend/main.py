@@ -30,6 +30,8 @@ from carpark_routes import router as carpark_router
 from mrt_routes import router as mrt_router
 from push_routes import push_watcher, router as push_router
 from route_shapes import router as shape_router
+from places_search import router as places_router
+from rate_limit import RateLimitMiddleware
 from config import DEFAULT_MONITORED_STOPS
 from data_collector import start_data_collection, start_fast_tracking
 from database import init_db, SessionLocal, User
@@ -137,6 +139,10 @@ _ALLOWED_ORIGINS = [
     "http://127.0.0.1:8000",
 ]
 
+# Per-IP request limits (rate_limit.py). Added first so it sits inside CORS and the
+# security headers: a 429 still reaches the browser as a readable response.
+app.add_middleware(RateLimitMiddleware)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_ALLOWED_ORIGINS,
@@ -175,6 +181,7 @@ app.include_router(carpark_router, prefix="/api")
 app.include_router(mrt_router, prefix="/api")
 app.include_router(push_router, prefix="/api")
 app.include_router(shape_router, prefix="/api")
+app.include_router(places_router, prefix="/api")
 
 # Serve the React/HTML frontend.
 # Must be mounted AFTER the API router so "/api/*" routes take priority.

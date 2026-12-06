@@ -20,6 +20,8 @@ GET  /api/data                       Database overview for the Data tab
 """
 
 import asyncio
+import hashlib
+import json
 import itertools
 import logging
 import math
@@ -62,6 +64,8 @@ from sqlalchemy.orm import Session
 from auth_routes import _client_ip, get_current_user, get_optional_user, require_admin
 from config import LTA_API_KEY, LTA_ARRIVAL_ENDPOINT, LTA_BASE_URL, DATABASE_URL
 from data_collector import persist_arrival_payload
+from fastapi.responses import Response
+from stop_search_rank import rank_stops
 from database import BusArrivalRecord, BusRoute, BusStop, BusTracking, DailyActivity, Feedback, MonitoredStop, SavedJourney, SessionLocal, SystemNotification, User, UserFavourite, UserSession, get_db
 from ml_model import model as global_model
 
@@ -676,40 +680,40 @@ def search_stops(
     db: Session = Depends(get_db),
 ) -> dict:
     """
-    Search bus stops by code prefix OR partial description/road name.
-    Returns up to `limit` results ordered by relevance (exact code match first).
+    Search bus stops by code, stop name or road name, best match first:
+    exact code > code prefix > name starts with the query > every query word starts a
+    word of the name (any order) > ... of name + road > name contains > road contains.
+    Same ranking as localStopSearch() in the front end (stop_search_rank.py).
     """
     q = q.strip()
-    results = (
-        db.query(BusStop)
-        .filter(
-            or_(
-                BusStop.bus_stop_code.ilike(f"{q}%"),
-                BusStop.description.ilike(f"%{q}%"),
-                BusStop.road_name.ilike(f"%{q}%"),
-            )
-        )
-        .order_by(
-            # Exact code matches first
-            (BusStop.bus_stop_code == q).desc(),
-            BusStop.bus_stop_code,
-        )
-        .limit(limit)
-        .all()
-    )
-    return {
-        "query": q,
-        "results": [
+    return {"query": q, "results": rank_stops(_stop_rows(db), q, limit)}
+
+
+# The ~5k-row stop directory, kept in memory for search (refreshed every 10 minutes,
+# so a stop sync shows up without a restart).
+_STOP_ROWS: dict = {"at": 0.0, "rows": []}
+_STOP_ROWS_TTL = 600
+
+
+def _stop_rows(db: Session) -> list[dict]:
+    now = _time.monotonic()
+    if not _STOP_ROWS["rows"] or now - _STOP_ROWS["at"] > _STOP_ROWS_TTL:
+        rows = db.query(
+            BusStop.bus_stop_code, BusStop.description, BusStop.road_name,
+            BusStop.latitude, BusStop.longitude,
+        ).all()
+        _STOP_ROWS["rows"] = [
             {
-                "bus_stop_code": s.bus_stop_code,
-                "description":   s.description,
-                "road_name":     s.road_name,
-                "latitude":      s.latitude,
-                "longitude":     s.longitude,
+                "bus_stop_code": r.bus_stop_code,
+                "description":   r.description,
+                "road_name":     r.road_name,
+                "latitude":      r.latitude,
+                "longitude":     r.longitude,
             }
-            for s in results
-        ],
-    }
+            for r in rows
+        ]
+        _STOP_ROWS["at"] = now
+    return _STOP_ROWS["rows"]
 
 
 @router.get("/stops/nearby")
@@ -766,7 +770,7 @@ def nearby_stops(
 
 
 @router.get("/stops/all")
-def all_stops(db: Session = Depends(get_db)) -> dict:
+def all_stops(request: Request, db: Session = Depends(get_db)) -> Response:
     """Full bus-stop directory in compact form, for the client to cache so stop
     search and browse keep working offline (live arrivals still need network).
     Declared before /stops/{stop_code} so 'all' isn't treated as a code."""
@@ -777,7 +781,7 @@ def all_stops(db: Session = Depends(get_db)) -> dict:
         )
         .all()
     )
-    return {
+    payload = {
         "count": len(rows),
         "stops": [
             {
@@ -790,6 +794,14 @@ def all_stops(db: Session = Depends(get_db)) -> dict:
             for r in rows
         ],
     }
+    # 735 KB (135 KB gzipped): let browsers keep it for a day and revalidate cheaply.
+    # Same compact JSON as FastAPI's default response. Weak ETag, since gzip changes the bytes.
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    etag = 'W/"' + hashlib.sha1(body).hexdigest()[:20] + '"'
+    headers = {"Cache-Control": "public, max-age=86400", "ETag": etag}
+    if etag in request.headers.get("if-none-match", ""):
+        return Response(status_code=304, headers=headers)
+    return Response(body, media_type="application/json", headers=headers)
 
 
 @router.get("/stops/{stop_code}")
