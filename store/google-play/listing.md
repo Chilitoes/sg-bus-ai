@@ -1,16 +1,16 @@
-# Google Play store listing: SG Bus AI
+# Google Play store listing: Kerbside
 
 Paste these into Play Console › Grow › Store presence › Main store listing.
 
 ## App name (max 30)
-SG Bus AI – Live 3D Buses
+Kerbside – Live 3D Buses
 
 ## Short description (max 80)
 Live Singapore bus arrivals on a 3D map, plus MRT train times and carpark lots.
 
 ## Full description (max 4000)
 
-See your bus coming. SG Bus AI shows every bus around you on a live 3D map of Singapore, using LTA's real-time data, so you know exactly where your bus is and when to leave.
+See your bus coming. Kerbside shows every bus around you on a live 3D map of Singapore, using LTA's real-time data, so you know exactly where your bus is and when to leave.
 
 LIVE BUSES ON A 3D MAP
 • Every bus near you, moving along the real roads in real time
@@ -42,7 +42,7 @@ PRIVATE BY DESIGN
 • No ads, no tracking, nothing sold
 • Location is only used to find what's near you
 
-Bus, train and carpark data from the Land Transport Authority (LTA DataMall), rainfall and traffic cameras from data.gov.sg, maps from OpenStreetMap contributors via OpenFreeMap and OneMap (Singapore Land Authority). SG Bus AI is an independent app and is not affiliated with LTA, SBS Transit, SMRT, Go-Ahead or Tower Transit.
+Bus, train and carpark data from the Land Transport Authority (LTA DataMall), rainfall and traffic cameras from data.gov.sg, maps from OpenStreetMap contributors via OpenFreeMap and OneMap (Singapore Land Authority). Kerbside is an independent app and is not affiliated with LTA, SBS Transit, SMRT, Go-Ahead or Tower Transit.
 
 ## Graphics (in this folder)
 | Play Console field | File |

@@ -1,4 +1,4 @@
-# SG Bus AI — Real-time Arrivals & Predictions
+# Kerbside (formerly SG Bus AI) — Real-time Arrivals & Predictions
 
 A full-stack web application that shows real-time Singapore bus arrivals from the
 LTA Datamall API and augments each arrival with an **AI-predicted adjustment**

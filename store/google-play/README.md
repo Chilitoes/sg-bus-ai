@@ -1,4 +1,4 @@
-# Publishing SG Bus AI on Google Play
+# Publishing Kerbside on Google Play
 
 The Play app is a **Trusted Web Activity (TWA)**: a small Android shell that
 opens https://alstonshi.com/bus/ full-screen in Chrome. Website updates reach
@@ -24,8 +24,8 @@ Already done (in the repos):
    | Field | Value |
    |---|---|
    | Package ID | `com.alstonshi.sgbus` (must match assetlinks.json; can never change) |
-   | App name | `SG Bus AI` |
-   | Launcher name | `SG Bus` |
+   | App name | `Kerbside` |
+   | Launcher name | `Kerbside` |
    | App version / version code | `1.0.0` / `1` |
    | Host | `alstonshi.com` |
    | Start URL | `/bus/` |
@@ -42,7 +42,7 @@ Already done (in the repos):
    Don't commit them to git.
 
 ## 3. Create the app in Play Console
-1. **Create app**: name `SG Bus AI`, English (Singapore) or English (UK), **App**, **Free**.
+1. **Create app**: name `Kerbside`, English (Singapore) or English (UK), **App**, **Free**.
 2. Fill **App content** from `app-content.md` and **Main store listing** from `listing.md`
    (upload the graphics from this folder).
 3. **Testing › Closed testing › Create track**, upload the `.aab`.

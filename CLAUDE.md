@@ -1,8 +1,8 @@
-# SG Bus AI — Claude Context
+# Kerbside (formerly SG Bus AI) — Claude Context
 
 ## Project overview
 
-SG Bus AI is a PWA at **alstonshi.com/bus** that predicts Singapore bus arrival times using historical LTA data.
+Kerbside (formerly SG Bus AI) is a PWA at **alstonshi.com/bus** that predicts Singapore bus arrival times using historical LTA data.
 
 Two-repo architecture:
 - **`chilitoes/sg-bus-ai`** — FastAPI backend + SQLite DB + background data collector. Also mirrors the frontend in `frontend/` so the backend can serve it directly if needed.
