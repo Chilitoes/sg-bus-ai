@@ -43,6 +43,18 @@ def _exempt(ip: str) -> bool:
     return any(addr in n for n in _EXEMPT_NETS)
 
 
+def _limit_key(ip: str) -> str:
+    """Bucket key: IPv6 by its /64 (one customer usually gets a whole /64, so rotating inside it
+    must not mint fresh buckets); IPv4-mapped IPv6 as plain IPv4. Exemption checks use the raw address."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if a.version == 6 and a.ipv4_mapped:
+        return str(a.ipv4_mapped)
+    return str(ipaddress.ip_network(f"{a}/64", strict=False)) if a.version == 6 else ip
+
+
 class _Window:
     def __init__(self, limit: int, window: float):
         self.limit, self.window = limit, window
@@ -79,9 +91,10 @@ class RateLimitMiddleware:
             now = time.monotonic()
             path = scope["path"].rstrip("/") or "/"
             route = self.routes.get((scope["method"], path))
-            wait = route.hit(ip, now) if route else 0.0
+            key = _limit_key(ip)
+            wait = route.hit(key, now) if route else 0.0
             if not wait:
-                wait = self.global_window.hit(ip, now)
+                wait = self.global_window.hit(key, now)
             if wait:
                 return await _too_many(send, wait)
         return await self.app(scope, receive, send)
