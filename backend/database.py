@@ -541,6 +541,7 @@ def _migrate_monitored_pinned() -> None:
     if "pinned" in {c["name"] for c in insp.get_columns("monitored_stops")}:
         return
     with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")  # sqlite3 auto-commits DDL otherwise; keep the whole migration atomic
         conn.execute(text("ALTER TABLE monitored_stops ADD COLUMN pinned BOOLEAN NOT NULL DEFAULT 0"))
         conn.execute(text(
             "UPDATE monitored_stops SET pinned = 1 WHERE is_active = 1 AND bus_stop_code NOT IN "
@@ -555,6 +556,7 @@ def _migrate_push_client_ip() -> None:
         return
     if "client_ip" not in {c["name"] for c in insp.get_columns("push_alerts")}:
         with engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
             conn.execute(text("ALTER TABLE push_alerts ADD COLUMN client_ip VARCHAR(64)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_push_alerts_client_ip ON push_alerts (client_ip)"))
 
@@ -570,6 +572,7 @@ def _migrate_session_token_hash() -> None:
     if "token" not in {c["name"] for c in insp.get_columns("user_sessions")}:
         return
     with engine.begin() as conn:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")  # sqlite3 auto-commits DDL otherwise; keep the whole migration atomic
         plain = [row[0] for row in conn.execute(text("SELECT token FROM user_sessions"))]
         conn.execute(text("ALTER TABLE user_sessions RENAME COLUMN token TO token_hash"))
         for tok in plain:
