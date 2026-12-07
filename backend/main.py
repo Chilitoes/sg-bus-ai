@@ -8,8 +8,8 @@ Startup sequence
 3. Load the ML model (or train from scratch if none saved yet).
 4. Launch the background data-collection loop as an asyncio task.
 
-The frontend (../frontend/) is served as static files at the root path ("/").
-All API endpoints are available under "/api/".
+All API endpoints are available under "/api/". The app itself is served from
+alstonshi.com/bus; any other path here redirects there (see old_frontend).
 """
 
 import asyncio
@@ -17,11 +17,10 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import Response
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import RedirectResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from api_routes import router
@@ -130,12 +129,10 @@ app = FastAPI(
     openapi_url=None if _PRODUCTION else "/openapi.json",
 )
 
+# The app (and the Play TWA, which opens alstonshi.com/bus) is the only browser caller.
 _ALLOWED_ORIGINS = [
     "https://alstonshi.com",
     "https://www.alstonshi.com",
-    "https://alston-b550mh.tail8c7cb3.ts.net",
-    "http://localhost:8000",
-    "http://127.0.0.1:8000",
 ]
 
 # Per-IP request limits (rate_limit.py). Added first so it sits inside CORS and the
@@ -181,14 +178,29 @@ app.include_router(mrt_router, prefix="/api")
 app.include_router(push_router, prefix="/api")
 app.include_router(shape_router, prefix="/api")
 
-# Serve the React/HTML frontend.
-# Must be mounted AFTER the API router so "/api/*" routes take priority.
-_frontend_dir = os.path.join(os.path.dirname(__file__), "..", "frontend")
-if os.path.isdir(_frontend_dir):
-    app.mount("/", StaticFiles(directory=_frontend_dir, html=True), name="frontend")
-    logger.info("Serving frontend from %s", os.path.abspath(_frontend_dir))
-else:
-    logger.warning("Frontend directory not found at %s", _frontend_dir)
+# This host used to serve its own copy of the app (last: 1.2.73). Old links and
+# bookmarks now go to the real one. Registered AFTER the API routers.
+_APP_URL = "https://alstonshi.com/bus/"
+_SAME_NAME_PAGES = {"privacy.html", "delete-account.html"}
+# Replaces the old copy's service worker: clears its caches, unregisters, and
+# sends open windows to the app. Browsers re-fetch sw.js on navigation, and
+# refuse a redirect for it, so this has to be a real script.
+_RETIRE_SW = """self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => e.waitUntil((async () => {
+  for (const k of await caches.keys()) await caches.delete(k);
+  await self.registration.unregister();
+  for (const c of await self.clients.matchAll({ type: "window" })) c.navigate("%s");
+})()));
+""" % _APP_URL
+
+
+@app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+def old_frontend(path: str) -> Response:
+    if path == "api" or path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+    if path == "sw.js":
+        return Response(_RETIRE_SW, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+    return RedirectResponse(_APP_URL + (path if path in _SAME_NAME_PAGES else ""), status_code=302)
 
 
 if __name__ == "__main__":
