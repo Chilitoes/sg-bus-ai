@@ -43,7 +43,8 @@ from urllib.parse import urlparse
 import pydantic
 from fastapi import APIRouter, HTTPException, Path, Request
 
-from database import PushAlert, SessionLocal
+from database import BusStop, PushAlert, SessionLocal
+from rate_limit import _limit_key
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -72,6 +73,7 @@ _STOP_RE = re.compile(r"^\d{5}$")
 _SVC_RE = re.compile(r"^[0-9A-Za-z]{1,6}$")
 
 MAX_PER_DEVICE = 8
+MAX_PER_IP = 8         # per client network (IPv6 /64), since the endpoint URL is client-chosen
 MAX_TOTAL = 1000
 ALERT_TTL = timedelta(hours=3)
 POLL_SEC = 15
@@ -156,8 +158,12 @@ def create_alert(body: AlertIn, request: Request) -> dict:
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid skip_until.")
 
+    ip = _limit_key(request.client.host if request.client else "unknown")
     db = SessionLocal()
     try:
+        codes = {c for c in (body.stop, body.board_stop, body.dest_stop) if c}
+        if db.query(BusStop).filter(BusStop.bus_stop_code.in_(codes)).count() != len(codes):
+            raise HTTPException(status_code=400, detail="Unknown bus stop.")
         now = datetime.utcnow()
         db.query(PushAlert).filter(PushAlert.expires_at < now).delete()
         if db.query(PushAlert).count() >= MAX_TOTAL:
@@ -167,6 +173,8 @@ def create_alert(body: AlertIn, request: Request) -> dict:
         mine.filter_by(kind=body.kind, service_no=body.service_no, watch_stop=body.stop).delete()
         if mine.count() >= MAX_PER_DEVICE:
             raise HTTPException(status_code=400, detail=f"Up to {MAX_PER_DEVICE} alerts at a time.")
+        if db.query(PushAlert).filter_by(client_ip=ip).count() >= MAX_PER_IP:
+            raise HTTPException(status_code=429, detail=f"Up to {MAX_PER_IP} alerts at a time from one network.")
         aid = secrets.token_urlsafe(24)
         db.add(PushAlert(
             id=aid, kind=body.kind, endpoint=body.subscription.endpoint,
@@ -177,7 +185,7 @@ def create_alert(body: AlertIn, request: Request) -> dict:
             phase=("boarding" if skip else "riding") if body.kind == "alight" else None,
             bus_lat=body.rider_lat if body.kind == "alight" and not skip else None,
             bus_lng=body.rider_lng if body.kind == "alight" and not skip else None,
-            created_at=now, expires_at=now + ALERT_TTL,
+            created_at=now, expires_at=now + ALERT_TTL, client_ip=ip,
         ))
         db.commit()
         return {"id": aid}

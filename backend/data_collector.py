@@ -55,7 +55,7 @@ from config import (
     MODEL_RETRAIN_INTERVAL_HOURS,
     ROTATION_BATCH_SIZE,
 )
-from database import BusArrivalRecord, BusStop, BusTracking, MonitoredStop, SessionLocal
+from database import BusArrivalRecord, BusStop, BusTracking, MonitoredStop, SessionLocal, collected_stop_clause
 from ml_model import model as global_model
 
 logger = logging.getLogger(__name__)
@@ -134,7 +134,7 @@ async def fetch_arrivals(client: httpx.AsyncClient, stop_code: str) -> dict:
         resp.raise_for_status()
         return resp.json()
     except Exception as exc:
-        logger.warning("LTA API error for stop %s: %s", stop_code, exc)
+        logger.warning("LTA API error for stop %s: %s: %s", stop_code, type(exc).__name__, exc)
         return {}
 
 
@@ -384,7 +384,7 @@ async def start_fast_tracking() -> None:
                         code for (code,) in db.query(BusTracking.bus_stop_code)
                         .join(MonitoredStop, MonitoredStop.bus_stop_code == BusTracking.bus_stop_code)
                         .filter(
-                            MonitoredStop.is_active.is_(True),
+                            collected_stop_clause(),
                             BusTracking.is_closed.is_(False),
                             BusTracking.last_seen >= now - _LINK_GAP,
                             BusTracking.last_estimate <= now + _FAST_WINDOW,
@@ -500,8 +500,8 @@ async def start_data_collection() -> None:
                 db = SessionLocal()
                 try:
                     monitored = [
-                        s.bus_stop_code
-                        for s in db.query(MonitoredStop).filter_by(is_active=True).all()
+                        code for (code,) in
+                        db.query(MonitoredStop.bus_stop_code).filter(collected_stop_clause())
                     ]
                     rotation = _rotation_batch(db, exclude=set(monitored))
                 finally:

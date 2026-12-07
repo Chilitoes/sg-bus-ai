@@ -3,7 +3,7 @@ Account + favourites router.
 
 Deliberately simple:
 - Passwords hashed with salted PBKDF2-HMAC-SHA256 (stdlib, no extra deps).
-- Sessions are opaque random tokens stored in the DB (revocable per device).
+- Sessions are opaque random tokens; the DB keeps only their SHA-256 (revocable per device).
 - Clients send  Authorization: Bearer <token>.
 
 Endpoints
@@ -37,8 +37,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from config import GOOGLE_CLIENT_ID
-from database import (Feedback, MonitoredStop, SavedCarpark, SavedJourney, SavedStation, User,
-                      UserFavourite, UserSession, get_db)
+from database import (BusStop, Feedback, MonitoredStop, SavedCarpark, SavedJourney, SavedStation, User,
+                      UserFavourite, UserSession, get_db, token_hash)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -173,7 +173,7 @@ def get_current_user(
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Not logged in")
     token = authorization.removeprefix("Bearer ").strip()
-    session = db.query(UserSession).filter_by(token=token).first()
+    session = db.query(UserSession).filter_by(token_hash=token_hash(token)).first()
     if session is None:
         raise HTTPException(status_code=401, detail="Session expired. Log in again.")
     if session.last_used < datetime.utcnow() - timedelta(days=SESSION_TTL_DAYS):
@@ -197,7 +197,7 @@ def get_optional_user(
     if not authorization or not authorization.startswith("Bearer "):
         return None
     token = authorization.removeprefix("Bearer ").strip()
-    session = db.query(UserSession).filter_by(token=token).first()
+    session = db.query(UserSession).filter_by(token_hash=token_hash(token)).first()
     if session is None:
         return None
     if session.last_used < datetime.utcnow() - timedelta(days=SESSION_TTL_DAYS):
@@ -218,7 +218,7 @@ def require_admin(user: User = Depends(get_current_user)) -> User:
 
 def _issue_token(db: Session, user_id: int) -> str:
     token = secrets.token_hex(32)
-    db.add(UserSession(token=token, user_id=user_id))
+    db.add(UserSession(token_hash=token_hash(token), user_id=user_id))
     db.commit()
     return token
 
@@ -248,7 +248,8 @@ def _fav_out(f: UserFavourite) -> dict:
 
 
 def _ensure_monitored(db: Session, stop_code: str) -> None:
-    """Favourited stops join the background collector so they build history."""
+    """Favourited stops join the background collector so they build history.
+    Callers pass only codes that exist in bus_stops (_stop_exists)."""
     existing = db.query(MonitoredStop).filter_by(bus_stop_code=stop_code).first()
     if existing:
         existing.is_active = True
@@ -416,7 +417,7 @@ def logout(
 ) -> dict:
     if authorization and authorization.startswith("Bearer "):
         token = authorization.removeprefix("Bearer ").strip()
-        db.query(UserSession).filter_by(token=token).delete()
+        db.query(UserSession).filter_by(token_hash=token_hash(token)).delete()
         db.commit()
     return {"status": "ok"}
 
@@ -445,7 +446,7 @@ def change_password(
     # Revoke every other session so a stolen token dies with the old password
     current_token = (authorization or "").removeprefix("Bearer ").strip()
     db.query(UserSession).filter(
-        UserSession.user_id == user.id, UserSession.token != current_token
+        UserSession.user_id == user.id, UserSession.token_hash != token_hash(current_token)
     ).delete()
     db.commit()
     return {"status": "ok"}
@@ -562,6 +563,12 @@ def _validate_stop_code(code: str) -> str:
     return code.upper()
 
 
+def _stop_exists(db: Session, code: str) -> bool:
+    """Only real stops (the LTA directory) can be saved, so made-up codes never
+    reach the collector."""
+    return db.get(BusStop, code) is not None
+
+
 @router.post("/favourites/{stop_code}")
 def add_favourite(
     stop_code: str = Path(..., max_length=10),
@@ -570,6 +577,8 @@ def add_favourite(
     db: Session = Depends(get_db),
 ) -> dict:
     stop_code = _validate_stop_code(stop_code)
+    if not _stop_exists(db, stop_code):
+        raise HTTPException(status_code=400, detail="Unknown bus stop.")
     count = db.query(func.count(UserFavourite.id)).filter_by(user_id=user.id).scalar() or 0
     existing = (
         db.query(UserFavourite)
@@ -702,6 +711,8 @@ def sync_favourites(
         if not code or not _STOP_CODE_RE.match(code):
             continue
         if code in existing_codes or len(existing_codes) >= MAX_FAVOURITES:
+            continue
+        if not _stop_exists(db, code):
             continue
         desc = fav.get("description")
         road = fav.get("road_name")

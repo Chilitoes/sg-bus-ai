@@ -5,7 +5,7 @@
 Kerbside (formerly SG Bus AI) is a PWA at **alstonshi.com/bus** that predicts Singapore bus arrival times using historical LTA data.
 
 Two-repo architecture:
-- **`chilitoes/sg-bus-ai`** — FastAPI backend + SQLite DB + background data collector. Also mirrors the frontend in `frontend/` so the backend can serve it directly if needed.
+- **`chilitoes/sg-bus-ai`** — FastAPI backend + SQLite DB + background data collector. `frontend/` is an old mirror of the app; the backend no longer serves it (non-API paths redirect to alstonshi.com/bus).
 - **`chilitoes/main-portfolio`** — GitHub Pages site; the PWA lives at `bus/` (HTML, CSS, JS). GitHub Actions deploys `main` to alstonshi.com.
 
 ## Backend deployment
@@ -57,7 +57,6 @@ When bumping a version:
 1. Update `APP_VERSION` in `bus/app.js`
 2. Update `CACHE` in `bus/sw.js` (e.g. `sgbus-shell-v1.1.13`)
 3. Update `?v=` query strings on `<link>` and `<script>` tags in `bus/index.html`
-4. Mirror changes to `sg-bus-ai/frontend/` if they affect the backend-served copy
 
 ## Safe fallback version
 

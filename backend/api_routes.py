@@ -66,7 +66,7 @@ from config import LTA_API_KEY, LTA_ARRIVAL_ENDPOINT, LTA_BASE_URL, DATABASE_URL
 from data_collector import persist_arrival_payload
 from fastapi.responses import Response
 from stop_search_rank import rank_stops
-from database import BusArrivalRecord, BusRoute, BusStop, BusTracking, DailyActivity, Feedback, MonitoredStop, SavedJourney, SessionLocal, SystemNotification, User, UserFavourite, UserSession, get_db
+from database import BusArrivalRecord, BusRoute, BusStop, BusTracking, DailyActivity, Feedback, MonitoredStop, SavedJourney, SessionLocal, SystemNotification, User, UserFavourite, UserSession, collected_stop_clause, get_db, token_hash
 from ml_model import model as global_model
 
 logger = logging.getLogger(__name__)
@@ -220,7 +220,7 @@ async def _call_lta(stop_code: str) -> tuple[dict, bool]:
         if exc.response.status_code == 401:
             logger.error("LTA API rejected our key (401).")
             raise HTTPException(status_code=502, detail="Upstream bus data is temporarily unavailable.")
-        logger.warning("LTA API error: %s", exc)
+        logger.warning("LTA API error: %s: %s", type(exc).__name__, exc)
         raise HTTPException(status_code=502, detail="Upstream bus data is temporarily unavailable.")
     except Exception as exc:
         logger.warning("Could not reach LTA API: %s: %s", type(exc).__name__, exc)
@@ -892,9 +892,9 @@ def add_monitored(stop_code: str = Path(..., max_length=10), admin: User = Depen
     stop_code = _check_stop_code(stop_code)
     existing = db.query(MonitoredStop).filter_by(bus_stop_code=stop_code).first()
     if existing:
-        existing.is_active = True
+        existing.is_active = existing.pinned = True
     else:
-        db.add(MonitoredStop(bus_stop_code=stop_code))
+        db.add(MonitoredStop(bus_stop_code=stop_code, pinned=True))
     db.commit()
     return {"status": "added", "bus_stop_code": stop_code}
 
@@ -904,7 +904,7 @@ def remove_monitored(stop_code: str = Path(..., max_length=10), admin: User = De
     stop_code = _check_stop_code(stop_code)
     row = db.query(MonitoredStop).filter_by(bus_stop_code=stop_code).first()
     if row:
-        row.is_active = False
+        row.is_active = row.pinned = False
         db.commit()
     return {"status": "removed", "bus_stop_code": stop_code}
 
@@ -1956,11 +1956,8 @@ def _compute_data_overview(db: Session) -> dict:
         for t in closed_rows
     ]
 
-    # Monitored stops
-    monitored = [
-        s.bus_stop_code
-        for s in db.query(MonitoredStop).filter_by(is_active=True).all()
-    ]
+    # Monitored stops (the ones the collector actually polls)
+    monitored = [code for (code,) in db.query(MonitoredStop.bus_stop_code).filter(collected_stop_clause())]
 
     # ── Leaderboards (last 30 days, min 20 observations) ─────────────────
     thirty_days_ago = datetime.utcnow() - timedelta(days=30)
@@ -2187,7 +2184,7 @@ def submit_feedback(
     username: str | None = None
     if authorization and authorization.startswith("Bearer "):
         token = authorization.removeprefix("Bearer ").strip()
-        session = db.query(UserSession).filter_by(token=token).first()
+        session = db.query(UserSession).filter_by(token_hash=token_hash(token)).first()
         if session:
             u = db.query(User).filter_by(id=session.user_id).first()
             if u:
@@ -2465,7 +2462,7 @@ def _compute_analytics(db: Session) -> dict:
     # ── Users ──────────────────────────────────────────────────────────────────
     total_users = db.query(func.count(User.id)).scalar() or 0
     active_sessions_30d = (
-        db.query(func.count(UserSession.token))
+        db.query(func.count(UserSession.token_hash))
         .filter(UserSession.last_used >= datetime.utcnow() - timedelta(days=30))
         .scalar() or 0
     )

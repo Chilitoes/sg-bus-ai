@@ -25,6 +25,7 @@ ROUTE_LIMITS = [
     ("POST", "/api/auth/delete-account", 5, 60),
     ("POST", "/api/auth/google", 10, 60),
     ("POST", "/api/feedback", 5, 60),
+    ("POST", "/api/push/alerts", 10, 60),
 ]
 # Real visitors peak below ~100 requests a minute (journal, 2026-12-04..07); scanners hit 300+.
 GLOBAL_LIMIT = (240, 60)

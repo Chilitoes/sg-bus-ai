@@ -11,6 +11,7 @@ monitored_stops      – bus stop codes the background collector polls
 bus_stops            – full Singapore bus stop directory (synced from LTA)
 """
 
+import hashlib
 from datetime import datetime
 
 from sqlalchemy import (
@@ -23,9 +24,12 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    and_,
     create_engine,
     event,
+    exists,
     inspect,
+    or_,
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
@@ -141,12 +145,17 @@ class BusStop(Base):
 
 
 class MonitoredStop(Base):
-    """Bus stop codes the background data collector actively polls."""
+    """Bus stop codes the background data collector actively polls.
+
+    Favourited stops are added automatically and polled only while someone
+    still has them saved (see collected_stop_clause). ``pinned`` stops (added
+    by the admin or the MONITORED_STOPS env var) are polled regardless."""
     __tablename__ = "monitored_stops"
 
     bus_stop_code = Column(String(10), primary_key=True)
     added_at      = Column(DateTime, default=datetime.utcnow, nullable=False)
     is_active     = Column(Boolean, default=True, nullable=False)
+    pinned        = Column(Boolean, default=False, nullable=False)
 
 
 class BusRoute(Base):
@@ -199,10 +208,12 @@ class User(Base):
 
 
 class UserSession(Base):
-    """Opaque bearer tokens. One row per logged-in device; revocable."""
+    """Opaque bearer tokens. One row per logged-in device; revocable.
+    Only the token's SHA-256 (token_hash()) is stored, so a leaked database
+    can't be replayed as live logins."""
     __tablename__ = "user_sessions"
 
-    token      = Column(String(64), primary_key=True)
+    token_hash = Column(String(64), primary_key=True)
     user_id    = Column(Integer, index=True, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     last_used  = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -287,6 +298,7 @@ class PushAlert(Base):
     phase       = Column(String(10), nullable=True)     # alight: "boarding" | "riding"
     created_at  = Column(DateTime, default=datetime.utcnow, nullable=False)
     expires_at  = Column(DateTime, nullable=False)
+    client_ip   = Column(String(64), nullable=True, index=True)  # rate_limit._limit_key form
 
 
 class SavedStation(Base):
@@ -369,6 +381,19 @@ class DailyActivity(Base):
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+def token_hash(token: str) -> str:
+    """What user_sessions stores for a bearer token."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def collected_stop_clause():
+    """Monitored stops the collector polls: active, and either pinned or still
+    in at least one user's favourites (so a deleted favourite stops costing
+    LTA calls)."""
+    favourited = exists().where(UserFavourite.bus_stop_code == MonitoredStop.bus_stop_code)
+    return and_(MonitoredStop.is_active.is_(True), or_(MonitoredStop.pinned.is_(True), favourited))
+
 
 def get_db():
     """FastAPI dependency that yields a DB session and closes it afterwards."""
@@ -507,6 +532,51 @@ def _migrate_arrival_indexes() -> None:
             pass
 
 
+def _migrate_monitored_pinned() -> None:
+    """Add monitored_stops.pinned. On that first run, pin the active stops
+    nobody has favourited (seeded or admin-added) so they keep being polled."""
+    insp = inspect(engine)
+    if "monitored_stops" not in insp.get_table_names():
+        return
+    if "pinned" in {c["name"] for c in insp.get_columns("monitored_stops")}:
+        return
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE monitored_stops ADD COLUMN pinned BOOLEAN NOT NULL DEFAULT 0"))
+        conn.execute(text(
+            "UPDATE monitored_stops SET pinned = 1 WHERE is_active = 1 AND bus_stop_code NOT IN "
+            "(SELECT bus_stop_code FROM user_favourites)"
+        ))
+
+
+def _migrate_push_client_ip() -> None:
+    """Add push_alerts.client_ip (per-network alert cap)."""
+    insp = inspect(engine)
+    if "push_alerts" not in insp.get_table_names():
+        return
+    if "client_ip" not in {c["name"] for c in insp.get_columns("push_alerts")}:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE push_alerts ADD COLUMN client_ip VARCHAR(64)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_push_alerts_client_ip ON push_alerts (client_ip)"))
+
+
+def _migrate_session_token_hash() -> None:
+    """Replace plain-text session tokens with their SHA-256, in place, so
+    nobody is logged out. Runs once: it renames the `token` column to
+    `token_hash` in the same transaction, so a second run finds nothing to do
+    and a failure leaves the table untouched."""
+    insp = inspect(engine)
+    if "user_sessions" not in insp.get_table_names():
+        return
+    if "token" not in {c["name"] for c in insp.get_columns("user_sessions")}:
+        return
+    with engine.begin() as conn:
+        plain = [row[0] for row in conn.execute(text("SELECT token FROM user_sessions"))]
+        conn.execute(text("ALTER TABLE user_sessions RENAME COLUMN token TO token_hash"))
+        for tok in plain:
+            conn.execute(text("UPDATE user_sessions SET token_hash = :h WHERE token_hash = :t"),
+                         {"h": token_hash(tok), "t": tok})
+
+
 def init_db(seed_stops: list[str] | None = None) -> None:
     """Create all tables and optionally seed the monitored-stops list."""
     Base.metadata.create_all(bind=engine)
@@ -517,14 +587,19 @@ def init_db(seed_stops: list[str] | None = None) -> None:
     _migrate_admin_column()
     _migrate_label_version_column()
     _migrate_arrival_indexes()
+    _migrate_monitored_pinned()
+    _migrate_push_client_ip()
+    _migrate_session_token_hash()
     # DailyActivity is new — create_all handles it; no column migration needed.
     if seed_stops:
         db = SessionLocal()
         try:
             for code in seed_stops:
-                exists = db.query(MonitoredStop).filter_by(bus_stop_code=code).first()
-                if not exists:
-                    db.add(MonitoredStop(bus_stop_code=code))
+                row = db.query(MonitoredStop).filter_by(bus_stop_code=code).first()
+                if row:
+                    row.pinned = True
+                else:
+                    db.add(MonitoredStop(bus_stop_code=code, pinned=True))
             db.commit()
         finally:
             db.close()
