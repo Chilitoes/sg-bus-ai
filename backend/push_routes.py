@@ -40,6 +40,8 @@ from datetime import datetime, timedelta
 from pathlib import Path as FsPath
 from urllib.parse import urlparse
 
+from urllib3.util import parse_url
+
 import pydantic
 from fastapi import APIRouter, HTTPException, Path, Request
 
@@ -69,6 +71,24 @@ _PUSH_HOSTS = re.compile(
     r"|[a-z0-9.-]*push\.services\.mozilla\.com|web\.push\.apple\.com|[a-z0-9.-]*\.notify\.windows\.com"
     r"|[a-z0-9.-]*\.push\.apple\.com)$"
 )
+def push_endpoint_ok(endpoint: str) -> bool:
+    """True only for an https URL whose real host is a known push service.
+    Checked with urllib3, the parser requests/pywebpush connect with, and with
+    urlparse; both must agree. Rejects backslashes (urlparse and urllib3 read
+    `https://evil.com\\@fcm.googleapis.com` as different hosts), userinfo and odd ports."""
+    if "\\" in endpoint or any(ord(c) <= 0x20 for c in endpoint):
+        return False
+    try:
+        u = parse_url(endpoint)
+        p = urlparse(endpoint)
+    except Exception:
+        return False
+    host = (u.host or "").lower()
+    return (u.scheme == "https" and p.scheme == "https" and not u.auth and "@" not in p.netloc
+            and u.port in (None, 443) and host == (p.hostname or "").lower()
+            and bool(_PUSH_HOSTS.fullmatch(host)))
+
+
 _STOP_RE = re.compile(r"^\d{5}$")
 _SVC_RE = re.compile(r"^[0-9A-Za-z]{1,6}$")
 
@@ -143,8 +163,7 @@ def push_key() -> dict:
 def create_alert(body: AlertIn, request: Request) -> dict:
     if not push_enabled():
         raise HTTPException(status_code=503, detail="Push notifications aren't set up on the server.")
-    host = (urlparse(body.subscription.endpoint).hostname or "").lower()
-    if urlparse(body.subscription.endpoint).scheme != "https" or not _PUSH_HOSTS.match(host):
+    if not push_endpoint_ok(body.subscription.endpoint):
         raise HTTPException(status_code=400, detail="Unsupported push service.")
     if not _SVC_RE.match(body.service_no) or not _STOP_RE.match(body.stop):
         raise HTTPException(status_code=400, detail="Invalid stop or service.")
