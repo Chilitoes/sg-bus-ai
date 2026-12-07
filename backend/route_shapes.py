@@ -33,6 +33,7 @@ import time
 import httpx
 from fastapi import APIRouter, HTTPException, Path
 from fastapi.responses import JSONResponse
+from sqlalchemy import func
 
 from database import BusRoute, BusStop, RouteShape, SessionLocal
 
@@ -64,7 +65,9 @@ def _stops_for(service_no: str) -> dict[int, list[tuple[str, float, float]]]:
     try:
         rows = (db.query(BusRoute.direction, BusRoute.stop_sequence, BusRoute.bus_stop_code, BusStop.latitude, BusStop.longitude)
                 .outerjoin(BusStop, BusStop.bus_stop_code == BusRoute.bus_stop_code)
-                .filter(BusRoute.service_no == service_no)
+                # LTA spells some services in lower case (12e, 851e) and others in
+                # upper (850E); callers upper-case, so match case-insensitively.
+                .filter(func.upper(BusRoute.service_no) == service_no.upper())
                 .order_by(BusRoute.direction, BusRoute.stop_sequence).all())
     finally:
         db.close()
