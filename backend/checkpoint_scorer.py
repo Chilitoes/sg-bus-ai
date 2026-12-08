@@ -46,11 +46,15 @@ class Zone:
     camera: str                              # LTA camera id
     polygon: tuple[tuple[int, int], ...]     # lane area, 1920x1080 pixels
     thresholds: tuple[float, float, float]   # count where moderate / busy / jammed start
+    classes: tuple[int, ...] = (2, 3, 5, 7)  # COCO classes counted (see WEIGHTS)
 
 
-# Polygons drawn on 1920x1080 frames. Thresholds fitted on 190 hand-labelled
-# zone-frames from 9-25 Nov 2026 (all hours), checked on 125 more from
-# 27 Nov-7 Dec: 69% exact level, 89% within one level.
+# Polygons drawn on 1920x1080 frames. Thresholds fitted on hand-labelled frames
+# from 9-25 Nov 2026 (all hours), checked on 25 more per zone from 27 Nov-7 Dec.
+# Labels are the car lanes as a driver would judge them. 4703 and 2701-in were
+# refitted on 8 Dec with at least 1.4x between levels, so a reading near one
+# boundary does not flip Busy/Jammed; widening the others cost accuracy. The chip
+# shows the median of the last 3 readings (latest_levels), not a single one.
 ZONES: tuple[Zone, ...] = (
     # 2701 looks along the Causeway from Woodlands: water side = to JB, rail side = into SG.
     Zone("woodlands", "out", "2701",
@@ -60,16 +64,20 @@ ZONES: tuple[Zone, ...] = (
     Zone("woodlands", "in", "2701",
          ((900, 920), (1100, 770), (1300, 640), (1500, 520), (1700, 410), (1840, 340), (1900, 380),
           (1700, 490), (1500, 610), (1300, 760), (1100, 900), (1000, 980), (950, 1080), (800, 1080)),
-         (9.5, 14.5, 17)),
+         (9.5, 14.5, 20.5)),
     # 2702: the BKE car lanes heading to the Causeway (to JB), Singapore side.
     Zone("woodlands", "out", "2702",
          ((930, 610), (990, 600), (1560, 1080), (1240, 1080)),
          (8, 9.5, 18.5)),
-    # 4703: arrival queue off the Second Link bridge (into SG).
+    # 4703: arrival queue off the Second Link bridge (into SG), from the cones to the sea wall.
+    # The lanes beyond the kerb are shared: cars on some days, lorries queueing for cargo clearance
+    # on others. So this zone counts cars and motorcycles only; lorries (and the roadside cabinets
+    # the detector takes for lorries) are left out. Left of the cones is the departure lane to JB.
     Zone("tuas", "in", "4703",
-         ((380, 60), (640, 40), (1000, 170), (1300, 280), (1600, 360), (1900, 420), (1900, 600),
-          (1650, 560), (1400, 500), (1250, 460), (1050, 350), (850, 260), (600, 160)),
-         (8.5, 28.5, 32.5)),
+         ((330, 48), (640, 40), (1000, 170), (1300, 280), (1600, 360), (1900, 420), (1900, 600),
+          (1700, 630), (1567, 610), (1443, 530), (1283, 478), (1125, 415), (990, 365), (809, 294),
+          (716, 254), (628, 223), (491, 169), (369, 123), (316, 98)),
+         (7, 11.5, 23), classes=(2, 3)),
     # 4713: departure ramp to the Second Link (to JB).
     Zone("tuas", "out", "4713",
          ((1240, 480), (1290, 370), (1360, 290), (1460, 225), (1580, 170), (1700, 140), (1750, 165),
@@ -250,7 +258,8 @@ def zone_counts(camera: str, jpeg: bytes) -> dict[Zone, float]:
     px = (dets[:, 0] + dets[:, 2]) / 2
     py = dets[:, 3] - 0.15 * (dets[:, 3] - dets[:, 1])
     w = np.array([WEIGHTS[int(c)] for c in dets[:, 5]])
-    return {z: round(float(w[_inside(px, py, z.polygon)].sum()), 1) for z in zones}
+    return {z: round(float(w[_inside(px, py, z.polygon) & np.isin(dets[:, 5], z.classes)].sum()), 1)
+            for z in zones}
 
 
 # ── Collection ───────────────────────────────────────────────────────────────
@@ -357,23 +366,34 @@ HISTORY_DAYS = 56                      # heatmap looks back 8 weeks
 READY_DAYS = 28                        # heatmap shown once this much exists
 
 
+SMOOTH_N = 3                           # chip = median of this many latest readings per camera
+
+
+def smoothed(levels: list[int]) -> int:
+    """Median of the latest readings (newest first); with two, the worse one.
+    One odd reading never moves the chip on its own."""
+    lv = sorted(levels[:SMOOTH_N])
+    return lv[len(lv) // 2]
+
+
 def latest_levels(db, now: datetime | None = None) -> dict:
     """{checkpoint: {direction: {"level", "level_index", "measured_at"} | None}}.
-    A direction with two cameras takes the worse of their latest readings."""
+    Each camera's level is smoothed() over its fresh readings; a direction with
+    two cameras takes the worse camera."""
     from database import CheckpointSample
     now = now or datetime.utcnow()
     rows = (db.query(CheckpointSample)
             .filter(CheckpointSample.taken_at >= now - FRESH)
             .order_by(CheckpointSample.taken_at.desc()).all())
-    latest: dict[tuple[str, str, str], CheckpointSample] = {}
-    for r in rows:
-        latest.setdefault((r.checkpoint, r.direction, r.camera), r)
+    recent: dict[tuple[str, str, str], list[CheckpointSample]] = {}
+    for r in rows:                                           # newest first
+        recent.setdefault((r.checkpoint, r.direction, r.camera), []).append(r)
     out = {cp: {d: None for d in DIRECTIONS} for cp in CHECKPOINTS}
-    for (cp, d, _), r in latest.items():
-        cur = out[cp][d]
-        if cur is None or r.level > cur["level_index"]:
-            out[cp][d] = {"level": LEVELS[r.level], "level_index": r.level,
-                          "measured_at": r.taken_at.isoformat() + "Z"}
+    for (cp, d, _), rs in recent.items():
+        lvl, cur = smoothed([r.level for r in rs]), out[cp][d]
+        if cur is None or lvl > cur["level_index"]:
+            out[cp][d] = {"level": LEVELS[lvl], "level_index": lvl,
+                          "measured_at": rs[0].taken_at.isoformat() + "Z"}
     return out
 
 

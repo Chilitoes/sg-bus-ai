@@ -377,7 +377,10 @@ _CP_LEVELS = ("Clear", "Moderate", "Busy", "Jammed")
 
 def _decide_checkpoint(a: PushAlert, db) -> tuple[bool, str, str] | None:
     """Fire when the last two 5-minute readings since the alert was set are
-    both Moderate or better (worse camera wins within a reading)."""
+    both Moderate or better (worse camera wins within a reading). Two good
+    readings out of the last three is also what makes the smoothed chip
+    (checkpoint_scorer.smoothed) show Moderate or better, so the alert never
+    fires while the chip still says Busy or Jammed."""
     rows = (db.query(CheckpointSample.taken_at, CheckpointSample.level)
             .filter(CheckpointSample.checkpoint == a.watch_stop, CheckpointSample.direction == a.service_no,
                     CheckpointSample.taken_at > a.created_at).all())
