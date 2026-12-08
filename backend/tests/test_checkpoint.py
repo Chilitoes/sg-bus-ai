@@ -59,6 +59,36 @@ class Thresholds(unittest.TestCase):
         got = cs._inside(np.array([5.0, 15.0, 0.5, 9.9]), np.array([5.0, 5.0, 0.5, 11.0]), sq)
         self.assertEqual(got.tolist(), [True, False, True, False])
 
+    def test_smoothed_is_median_of_three_and_worse_of_two(self):
+        self.assertEqual(cs.smoothed([3]), 3)
+        self.assertEqual(cs.smoothed([1, 3]), 3)              # two readings: the worse one
+        self.assertEqual(cs.smoothed([3, 2, 3]), 3)           # busy/jammed flip holds at jammed
+        self.assertEqual(cs.smoothed([2, 3, 2]), 2)
+        self.assertEqual(cs.smoothed([3, 0, 0]), 0)           # one spike does not move it
+        self.assertEqual(cs.smoothed([0, 0, 3, 3]), 0)        # only the newest three count
+
+    def test_tuas_in_counts_cars_not_lorries(self):
+        """The 4703 zone covers lanes lorries share, so it counts cars and motorcycles only."""
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (1920, 1080)).save(buf, "JPEG")
+        # (x1, y1, x2, y2, score, cls): a car and a lorry both inside 4703 and inside 4713
+        fake = {"4703": [(900, 220, 960, 270, 0.9, 2), (1100, 200, 1250, 300, 0.9, 7), (950, 240, 990, 280, 0.9, 3)],
+                "4713": [(1400, 400, 1460, 450, 0.9, 2), (1500, 450, 1600, 540, 0.9, 7)]}
+        orig = cs.detect
+        try:
+            import numpy as np
+            for cam, dets in fake.items():
+                cs.detect = lambda img, box, d=dets: np.array(d, np.float32)
+                got = {(z.checkpoint, z.direction): n for z, n in cs.zone_counts(cam, buf.getvalue()).items()}
+                if cam == "4703":
+                    self.assertEqual(got, {("tuas", "in"): 1.5})       # car 1 + motorcycle 0.5, lorry left out
+                else:
+                    self.assertEqual(got, {("tuas", "out"): 3.0})      # car 1 + lorry 2
+        finally:
+            cs.detect = orig
+
     def test_travel_minutes(self):
         rows = [{"Name": "BKE", "Direction": 2, "StartPoint": "WOODLANDS CENTRE", "EstTime": 3},
                 {"Name": "AYE", "Direction": 2, "StartPoint": "TUAS CHECKPOINT", "EstTime": 1},
@@ -121,6 +151,20 @@ class Api(unittest.TestCase):
         self.assertEqual(got["woodlands"]["in"]["measured_at"], "2026-12-08T01:57:00Z")
         self.assertIsNone(got["tuas"]["in"])
         self.assertIsNone(got["tuas"]["out"])
+
+    def test_latest_levels_smooths_flips(self):
+        db = SessionLocal()
+        now = datetime(2026, 12, 8, 2, 0)
+        for m, lvl in ((1, 2), (6, 3), (11, 2), (16, 3)):            # newest first: busy, jammed, busy, jammed
+            _sample(db, m, cp="tuas", d="in", cam="4703", level=lvl, now=now)
+        for m, lvl in ((1, 3), (6, 0), (11, 0)):                      # one jammed spike after two clear
+            _sample(db, m, cp="tuas", d="out", cam="4713", level=lvl, now=now)
+        db.commit()
+        got = cs.latest_levels(db, now=now)
+        db.close()
+        self.assertEqual(got["tuas"]["in"]["level"], "busy")
+        self.assertEqual(got["tuas"]["in"]["measured_at"], "2026-12-08T01:59:00Z")
+        self.assertEqual(got["tuas"]["out"]["level"], "clear")
 
     def test_history_grid_and_ready_flag(self):
         db = SessionLocal()
@@ -261,8 +305,28 @@ class PushAlertFiring(unittest.TestCase):
         db.commit()
         self.assertEqual(self._run(), 1)
         self.assertEqual(self.sent, [("woodlands", "in", "Woodlands into Singapore: now Clear")])
+        chip = cs.latest_levels(db, now=start + timedelta(minutes=12))["woodlands"]["in"]
+        self.assertLessEqual(chip["level_index"], 1)   # the chip agrees when the alert fires
         self.assertEqual(self._run(), 0)          # gone after firing
         self.assertEqual(db.query(PushAlert).count(), 0)
+        db.close()
+
+    def test_no_fire_while_other_camera_still_jammed(self):
+        self.assertEqual(self._create(checkpoint="woodlands", direction="out").status_code, 200)
+        db = SessionLocal()
+        a = db.query(PushAlert).one()
+        start = a.created_at
+        for m in (-6, -1):    # 2702 jammed just before the alert, then stops reporting
+            db.add(CheckpointSample(taken_at=start + timedelta(minutes=m), checkpoint="woodlands",
+                                    direction="out", camera="2702", count=30, level=3))
+        for m in (1, 6):      # 2701 moderate twice after the alert
+            db.add(CheckpointSample(taken_at=start + timedelta(minutes=m), checkpoint="woodlands",
+                                    direction="out", camera="2701", count=9, level=1))
+        db.commit()
+        self.assertEqual(cs.latest_levels(db)["woodlands"]["out"]["level"], "jammed")
+        self.assertEqual(self._run(), 0)      # chip still says Jammed: hold the alert
+        self.assertEqual(self.sent, [])
+        self.assertEqual(db.query(PushAlert).count(), 1)
         db.close()
 
     def test_busy_reading_blocks_and_alert_expires(self):

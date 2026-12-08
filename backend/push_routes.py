@@ -377,7 +377,10 @@ _CP_LEVELS = ("Clear", "Moderate", "Busy", "Jammed")
 
 def _decide_checkpoint(a: PushAlert, db) -> tuple[bool, str, str] | None:
     """Fire when the last two 5-minute readings since the alert was set are
-    both Moderate or better (worse camera wins within a reading)."""
+    both Moderate or better (worse camera wins within a reading). Two good
+    readings out of the last three is also what makes the smoothed chip
+    (checkpoint_scorer.smoothed) show Moderate or better, so the alert never
+    fires while the chip still says Busy or Jammed."""
     rows = (db.query(CheckpointSample.taken_at, CheckpointSample.level)
             .filter(CheckpointSample.checkpoint == a.watch_stop, CheckpointSample.direction == a.service_no,
                     CheckpointSample.taken_at > a.created_at).all())
@@ -387,6 +390,12 @@ def _decide_checkpoint(a: PushAlert, db) -> tuple[bool, str, str] | None:
         worst[k] = max(worst.get(k, 0), lvl)
     last = [worst[k] for k in sorted(worst)[-2:]]
     if len(last) < 2 or max(last) > 1:
+        return None
+    # The chip must agree: with two cameras, one that stopped reporting can still hold
+    # the smoothed level at Busy/Jammed. Wait until it drops out of the fresh window.
+    import checkpoint_scorer
+    lv = checkpoint_scorer.latest_levels(db).get(a.watch_stop, {}).get(a.service_no)
+    if lv is None or lv["level_index"] > 1:
         return None
     return (True, f"{_CP_NAMES[a.watch_stop]} {_CP_DIRS[a.service_no]}: now {_CP_LEVELS[last[-1]]}",
             "Road traffic seen by Singapore-side cameras, not the immigration wait.")
