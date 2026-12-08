@@ -755,6 +755,26 @@ def nearby_stops(
         key=lambda t: t[0],
     )[:limit]
 
+    # Attach distinct bus service numbers serving each nearby stop from local
+    # BusRoute rows (single indexed SQLite query, zero external LTA calls).
+    svc_map: dict[str, list[str]] = {}
+    stop_codes = [s.bus_stop_code for _, s in ranked]
+    if stop_codes:
+        import re as _re
+        def _svc_key(svc: str):
+            m = _re.match(r"^(\d+)(.*)$", svc or "")
+            return (0, int(m.group(1)), m.group(2)) if m else (1, 0, svc or "")
+        rows = (
+            db.query(BusRoute.bus_stop_code, BusRoute.service_no)
+            .filter(BusRoute.bus_stop_code.in_(stop_codes))
+            .distinct()
+            .all()
+        )
+        for code, svc in rows:
+            svc_map.setdefault(code, []).append(svc)
+        for code in svc_map:
+            svc_map[code].sort(key=_svc_key)
+
     return {
         "results": [
             {
@@ -764,6 +784,7 @@ def nearby_stops(
                 "distance_m":    round(dist),
                 "latitude":      s.latitude,
                 "longitude":     s.longitude,
+                "services":      svc_map.get(s.bus_stop_code, []),
             }
             for dist, s in ranked
         ],
