@@ -9,6 +9,7 @@ bus_tracking         – links consecutive snapshots of the same bus to derive
                        the API (i.e. it has arrived)
 monitored_stops      – bus stop codes the background collector polls
 bus_stops            – full Singapore bus stop directory (synced from LTA)
+checkpoint_samples   – Woodlands / Tuas traffic level per camera, every 5 min
 """
 
 import hashlib
@@ -279,6 +280,9 @@ class PushAlert(Base):
                    `service_no`; ping when that bus reaches `watch_stop`, the
                    stop before `dest_stop`. The bus is followed by its live
                    position (`bus_lat`/`bus_lng`), updated every poll.
+    kind "checkpoint": ping once when checkpoint `watch_stop` ("woodlands" |
+                   "tuas"), direction `service_no` ("in" | "out"), reads
+                   Moderate or better twice in a row (checkpoint_samples).
     """
     __tablename__ = "push_alerts"
 
@@ -378,6 +382,29 @@ class DailyActivity(Base):
     metric = Column(String(30), nullable=False)
     label  = Column(String(30), nullable=False, default="")
     count  = Column(Integer,    default=0,      nullable=False)
+
+
+class CheckpointSample(Base):
+    """One scored camera image at a checkpoint (checkpoint_scorer.py).
+
+    direction "in" = into Singapore, "out" = to JB. `count` is the weighted
+    vehicle count in that direction's lane polygon (car 1, motorcycle 0.5,
+    bus/lorry 2); `level` indexes checkpoint_scorer.LEVELS (0 clear … 3 jammed).
+    """
+    __tablename__ = "checkpoint_samples"
+    __table_args__ = (
+        UniqueConstraint("camera", "direction", "taken_at", name="uq_checkpoint_sample"),
+        Index("ix_checkpoint_samples_cp_time", "checkpoint", "direction", "taken_at"),
+    )
+
+    id         = Column(Integer, primary_key=True)
+    taken_at   = Column(DateTime, nullable=False, index=True)   # UTC, when LTA took the photo
+    checkpoint = Column(String(12), nullable=False)             # "woodlands" | "tuas"
+    direction  = Column(String(4), nullable=False)              # "in" | "out"
+    camera     = Column(String(8), nullable=False)
+    count      = Column(Float, nullable=False)
+    level      = Column(Integer, nullable=False)
+    travel_min = Column(Integer, nullable=True)                 # LTA EstTravelTimes, SG-side stretch
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -593,7 +620,8 @@ def init_db(seed_stops: list[str] | None = None) -> None:
     _migrate_monitored_pinned()
     _migrate_push_client_ip()
     _migrate_session_token_hash()
-    # DailyActivity is new — create_all handles it; no column migration needed.
+    # DailyActivity and CheckpointSample are whole new tables: create_all makes
+    # them (with their indexes); no column migration needed.
     if seed_stops:
         db = SessionLocal()
         try:

@@ -7,9 +7,10 @@ with its push subscription; a background loop here watches LTA arrivals and
 sends a Web Push when it's time. Works on Android browsers and on iPhone for
 apps added to the Home Screen (iOS 16.4+).
 
-GET    /api/push/key           VAPID public key (or enabled=false)
-POST   /api/push/alerts        create an alert   → {"id": ...}
-DELETE /api/push/alerts/{id}   cancel it (the id is the secret)
+GET    /api/push/key                 VAPID public key (or enabled=false)
+POST   /api/push/alerts              create a bus alert          → {"id": ...}
+POST   /api/push/checkpoint-alerts   create a checkpoint alert   → {"id": ...}
+DELETE /api/push/alerts/{id}         cancel either kind (the id is the secret)
 
 Alert kinds
 -----------
@@ -24,6 +25,11 @@ alight  You're riding (or about to board) a bus and want a heads-up one stop
         board), then matched poll by poll to the nearest bus at the stop
         before the destination. When that bus is ~30 s from it, we push "Your
         stop is next".
+
+checkpoint  "Tell me when Woodlands into Singapore drops to Moderate or better".
+        Fires once, after two 5-minute readings in a row (checkpoint_samples)
+        say Clear or Moderate, so one lucky frame doesn't send it. Expires
+        like the others (ALERT_TTL).
 
 Requires `pywebpush` (in requirements.txt). If it isn't installed, push is
 reported as disabled and the app falls back to in-app alerts.
@@ -45,7 +51,7 @@ from urllib3.util import parse_url
 import pydantic
 from fastapi import APIRouter, HTTPException, Path, Request
 
-from database import BusStop, PushAlert, SessionLocal
+from database import BusStop, CheckpointSample, PushAlert, SessionLocal
 from rate_limit import _limit_key
 
 logger = logging.getLogger(__name__)
@@ -154,6 +160,28 @@ class AlertIn(pydantic.BaseModel):
     rider_lng: float | None = pydantic.Field(None, ge=103.5, le=104.1)
 
 
+class CheckpointAlertIn(pydantic.BaseModel):
+    subscription: _Sub
+    checkpoint: str = pydantic.Field(..., pattern="^(woodlands|tuas)$")
+    direction: str = pydantic.Field(..., pattern="^(in|out)$")   # in = into Singapore, out = to JB
+
+
+def _admit(db, endpoint: str, ip: str, kind: str, service_no: str, watch_stop: str) -> datetime:
+    """Caps shared by every alert kind. Drops expired alerts and this device's
+    identical alert (a repeat replaces it instead of stacking). Returns now."""
+    now = datetime.utcnow()
+    db.query(PushAlert).filter(PushAlert.expires_at < now).delete()
+    if db.query(PushAlert).count() >= MAX_TOTAL:
+        raise HTTPException(status_code=503, detail="Too many alerts right now. Try again later.")
+    mine = db.query(PushAlert).filter_by(endpoint=endpoint)
+    mine.filter_by(kind=kind, service_no=service_no, watch_stop=watch_stop).delete()
+    if mine.count() >= MAX_PER_DEVICE:
+        raise HTTPException(status_code=400, detail=f"Up to {MAX_PER_DEVICE} alerts at a time.")
+    if db.query(PushAlert).filter_by(client_ip=ip).count() >= MAX_PER_IP:
+        raise HTTPException(status_code=429, detail=f"Up to {MAX_PER_IP} alerts at a time from one network.")
+    return now
+
+
 @router.get("/push/key")
 def push_key() -> dict:
     return {"enabled": push_enabled(), "key": _public_key_b64}
@@ -183,17 +211,7 @@ def create_alert(body: AlertIn, request: Request) -> dict:
         codes = {c for c in (body.stop, body.board_stop, body.dest_stop) if c}
         if db.query(BusStop).filter(BusStop.bus_stop_code.in_(codes)).count() != len(codes):
             raise HTTPException(status_code=400, detail="Unknown bus stop.")
-        now = datetime.utcnow()
-        db.query(PushAlert).filter(PushAlert.expires_at < now).delete()
-        if db.query(PushAlert).count() >= MAX_TOTAL:
-            raise HTTPException(status_code=503, detail="Too many alerts right now. Try again later.")
-        mine = db.query(PushAlert).filter_by(endpoint=body.subscription.endpoint)
-        # Same kind + bus + stop replaces the old one instead of stacking.
-        mine.filter_by(kind=body.kind, service_no=body.service_no, watch_stop=body.stop).delete()
-        if mine.count() >= MAX_PER_DEVICE:
-            raise HTTPException(status_code=400, detail=f"Up to {MAX_PER_DEVICE} alerts at a time.")
-        if db.query(PushAlert).filter_by(client_ip=ip).count() >= MAX_PER_IP:
-            raise HTTPException(status_code=429, detail=f"Up to {MAX_PER_IP} alerts at a time from one network.")
+        now = _admit(db, body.subscription.endpoint, ip, body.kind, body.service_no, body.stop)
         aid = secrets.token_urlsafe(24)
         db.add(PushAlert(
             id=aid, kind=body.kind, endpoint=body.subscription.endpoint,
@@ -204,6 +222,29 @@ def create_alert(body: AlertIn, request: Request) -> dict:
             phase=("boarding" if skip else "riding") if body.kind == "alight" else None,
             bus_lat=body.rider_lat if body.kind == "alight" and not skip else None,
             bus_lng=body.rider_lng if body.kind == "alight" and not skip else None,
+            created_at=now, expires_at=now + ALERT_TTL, client_ip=ip,
+        ))
+        db.commit()
+        return {"id": aid}
+    finally:
+        db.close()
+
+
+@router.post("/push/checkpoint-alerts")
+def create_checkpoint_alert(body: CheckpointAlertIn, request: Request) -> dict:
+    if not push_enabled():
+        raise HTTPException(status_code=503, detail="Push notifications aren't set up on the server.")
+    if not push_endpoint_ok(body.subscription.endpoint):
+        raise HTTPException(status_code=400, detail="Unsupported push service.")
+    ip = _limit_key(request.client.host if request.client else "unknown")
+    db = SessionLocal()
+    try:
+        now = _admit(db, body.subscription.endpoint, ip, "checkpoint", body.direction, body.checkpoint)
+        aid = secrets.token_urlsafe(24)
+        db.add(PushAlert(
+            id=aid, kind="checkpoint", endpoint=body.subscription.endpoint,
+            p256dh=body.subscription.keys.p256dh, auth=body.subscription.keys.auth,
+            service_no=body.direction, watch_stop=body.checkpoint,
             created_at=now, expires_at=now + ALERT_TTL, client_ip=ip,
         ))
         db.commit()
@@ -329,6 +370,28 @@ def _decide(a: PushAlert, stops: dict[str, list[dict]], now: datetime) -> tuple[
     return None
 
 
+_CP_NAMES = {"woodlands": "Woodlands", "tuas": "Tuas"}
+_CP_DIRS = {"in": "into Singapore", "out": "towards JB"}
+_CP_LEVELS = ("Clear", "Moderate", "Busy", "Jammed")
+
+
+def _decide_checkpoint(a: PushAlert, db) -> tuple[bool, str, str] | None:
+    """Fire when the last two 5-minute readings since the alert was set are
+    both Moderate or better (worse camera wins within a reading)."""
+    rows = (db.query(CheckpointSample.taken_at, CheckpointSample.level)
+            .filter(CheckpointSample.checkpoint == a.watch_stop, CheckpointSample.direction == a.service_no,
+                    CheckpointSample.taken_at > a.created_at).all())
+    worst: dict[datetime, int] = {}
+    for t, lvl in rows:
+        k = t.replace(minute=t.minute - t.minute % 5, second=0, microsecond=0)
+        worst[k] = max(worst.get(k, 0), lvl)
+    last = [worst[k] for k in sorted(worst)[-2:]]
+    if len(last) < 2 or max(last) > 1:
+        return None
+    return (True, f"{_CP_NAMES[a.watch_stop]} {_CP_DIRS[a.service_no]}: now {_CP_LEVELS[last[-1]]}",
+            "Road traffic seen by Singapore-side cameras, not the immigration wait.")
+
+
 def _send(a: PushAlert, title: str, body: str) -> bool | None:
     """True = sent, None = subscription gone (drop it), False = temporary failure."""
     payload = json.dumps({"title": title, "body": body, "tag": f"sgbus-{a.kind}-{a.service_no}-{a.watch_stop}",
@@ -360,7 +423,7 @@ async def run_once() -> int:
         if not alerts:
             db.commit()
             return 0
-        needed = {s for a in alerts for s in (a.watch_stop, a.board_stop) if s}
+        needed = {s for a in alerts if a.kind != "checkpoint" for s in (a.watch_stop, a.board_stop) if s}
         payloads: dict[str, dict] = {}
         for stop in needed:
             try:
@@ -368,8 +431,11 @@ async def run_once() -> int:
             except Exception:  # noqa: BLE001 — skip this stop this round
                 pass
         for a in alerts:
-            stops = {s: _buses(payloads[s], a.service_no) for s in (a.watch_stop, a.board_stop) if s and s in payloads}
-            decision = _decide(a, stops, now)
+            if a.kind == "checkpoint":
+                decision = _decide_checkpoint(a, db)
+            else:
+                stops = {s: _buses(payloads[s], a.service_no) for s in (a.watch_stop, a.board_stop) if s and s in payloads}
+                decision = _decide(a, stops, now)
             if not decision:
                 continue
             _, title, body = decision

@@ -7,6 +7,7 @@ Startup sequence
 2. Seed monitored stops from MONITORED_STOPS env var.
 3. Load the ML model (or train from scratch if none saved yet).
 4. Launch the background data-collection loop as an asyncio task.
+5. Launch the checkpoint traffic scorer (checkpoint_scorer.py), every 5 min.
 
 All API endpoints are available under "/api/". The app itself is served from
 alstonshi.com/bus; any other path here redirects there (see old_frontend).
@@ -26,6 +27,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from api_routes import router
 from auth_routes import router as auth_router, hash_password, verify_password
 from carpark_routes import router as carpark_router
+from checkpoint_scorer import checkpoint_watcher
 from mrt_routes import router as mrt_router
 from push_routes import push_watcher, router as push_router
 from route_shapes import router as shape_router
@@ -89,12 +91,13 @@ async def lifespan(app: FastAPI):
     fast_task = asyncio.create_task(start_fast_tracking())
     warmer_task = asyncio.create_task(_admin_cache_warmer())
     push_task = asyncio.create_task(push_watcher())
+    checkpoint_task = asyncio.create_task(checkpoint_watcher())
 
     yield
 
     # ── Shutdown ──────────────────────────────────────────────────────────────
     logger.info("Shutting down …")
-    for task in (collector_task, fast_task, warmer_task, push_task):
+    for task in (collector_task, fast_task, warmer_task, push_task, checkpoint_task):
         task.cancel()
         try:
             await task

@@ -61,6 +61,7 @@ def _check_service_no(svc: str) -> str:
     return svc
 from sqlalchemy.orm import Session
 
+import checkpoint_scorer
 from auth_routes import _client_ip, get_current_user, get_optional_user, require_admin
 from config import LTA_API_KEY, LTA_ARRIVAL_ENDPOINT, LTA_BASE_URL, DATABASE_URL
 from data_collector import persist_arrival_payload
@@ -2067,9 +2068,22 @@ def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return R * 2 * math.asin(min(1.0, math.sqrt(a)))
 
 
+def _cp_levels() -> dict:
+    db = SessionLocal()
+    try:
+        return checkpoint_scorer.latest_levels(db)
+    except Exception as exc:  # noqa: BLE001 — levels are extra; never fail the cameras
+        logger.warning("checkpoint levels unavailable: %s", exc)
+        return {}
+    finally:
+        db.close()
+
+
 @router.get("/checkpoint/traffic")
 async def checkpoint_traffic() -> dict:
-    """Live LTA camera feeds + approach-road congestion for both checkpoints."""
+    """Live LTA camera feeds, the scored traffic level per direction
+    (`levels`: in = into Singapore, out = to JB; null = no reading in the last
+    20 min) and the Marsiling carpark, for both checkpoints."""
     global _cp_cache, _cp_cache_ts
     now_ts = _time.time()
     if _cp_cache and (now_ts - _cp_cache_ts) < _CP_CACHE_SEC:
@@ -2125,6 +2139,7 @@ async def checkpoint_traffic() -> dict:
 
     # Build a lookup dict: camera_id → normalised camera record
     cam_by_id = {c["CameraID"]: c for c in cameras_raw}
+    levels = await asyncio.to_thread(_cp_levels)
 
     for key, cp in _CHECKPOINTS.items():
         # Pick only the explicitly configured camera IDs, in order
@@ -2142,11 +2157,28 @@ async def checkpoint_traffic() -> dict:
         out[key] = {
             "name":    cp["name"],
             "cameras": cameras,
+            "levels":  levels.get(key, {"in": None, "out": None}),
         }
 
     out["fetched_at"] = datetime.utcnow().isoformat()
     _cp_cache = out
     _cp_cache_ts = now_ts
+    return out
+
+
+_cp_hist_cache: dict[str, tuple[float, dict]] = {}
+
+
+@router.get("/checkpoint/history")
+def checkpoint_history(checkpoint: str = Query(..., pattern="^(woodlands|tuas)$"),
+                       db: Session = Depends(get_db)) -> dict:
+    """Typical traffic level per weekday × 30-min slot (SGT) for each direction,
+    from the last 8 weeks of samples; `ready` once 28 days exist."""
+    hit = _cp_hist_cache.get(checkpoint)
+    if hit and _time.time() - hit[0] < 600:
+        return hit[1]
+    out = checkpoint_scorer.history_grid(db, checkpoint)
+    _cp_hist_cache[checkpoint] = (_time.time(), out)
     return out
 
 
