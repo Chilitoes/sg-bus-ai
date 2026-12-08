@@ -311,6 +311,24 @@ class PushAlertFiring(unittest.TestCase):
         self.assertEqual(db.query(PushAlert).count(), 0)
         db.close()
 
+    def test_no_fire_while_other_camera_still_jammed(self):
+        self.assertEqual(self._create(checkpoint="woodlands", direction="out").status_code, 200)
+        db = SessionLocal()
+        a = db.query(PushAlert).one()
+        start = a.created_at
+        for m in (-6, -1):    # 2702 jammed just before the alert, then stops reporting
+            db.add(CheckpointSample(taken_at=start + timedelta(minutes=m), checkpoint="woodlands",
+                                    direction="out", camera="2702", count=30, level=3))
+        for m in (1, 6):      # 2701 moderate twice after the alert
+            db.add(CheckpointSample(taken_at=start + timedelta(minutes=m), checkpoint="woodlands",
+                                    direction="out", camera="2701", count=9, level=1))
+        db.commit()
+        self.assertEqual(cs.latest_levels(db)["woodlands"]["out"]["level"], "jammed")
+        self.assertEqual(self._run(), 0)      # chip still says Jammed: hold the alert
+        self.assertEqual(self.sent, [])
+        self.assertEqual(db.query(PushAlert).count(), 1)
+        db.close()
+
     def test_busy_reading_blocks_and_alert_expires(self):
         self.assertEqual(self._create(checkpoint="tuas", direction="out").status_code, 200)
         db = SessionLocal()

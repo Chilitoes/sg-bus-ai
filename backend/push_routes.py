@@ -391,6 +391,12 @@ def _decide_checkpoint(a: PushAlert, db) -> tuple[bool, str, str] | None:
     last = [worst[k] for k in sorted(worst)[-2:]]
     if len(last) < 2 or max(last) > 1:
         return None
+    # The chip must agree: with two cameras, one that stopped reporting can still hold
+    # the smoothed level at Busy/Jammed. Wait until it drops out of the fresh window.
+    import checkpoint_scorer
+    lv = checkpoint_scorer.latest_levels(db).get(a.watch_stop, {}).get(a.service_no)
+    if lv is None or lv["level_index"] > 1:
+        return None
     return (True, f"{_CP_NAMES[a.watch_stop]} {_CP_DIRS[a.service_no]}: now {_CP_LEVELS[last[-1]]}",
             "Road traffic seen by Singapore-side cameras, not the immigration wait.")
 
