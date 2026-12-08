@@ -24,6 +24,7 @@ import io
 import logging
 import os
 import sys
+import time as _time
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -118,16 +119,42 @@ WEIGHTS = {2: 1.0, 3: 0.5, 5: 2.0, 7: 2.0}   # car, motorcycle, bus, truck
 _session = None
 
 
+_model_fail_at = 0.0
+_MODEL_RETRY_SEC = 3600   # after a failed download, wait an hour (each try is ~35 MB)
+_model_verified = False
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _ensure_model() -> Path:
-    if not MODEL_PATH.exists():
-        MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-        logger.info("Downloading %s …", MODEL_URL)
+    global _model_fail_at, _model_verified
+    if MODEL_PATH.exists():
+        if not _model_verified:
+            if _sha256_file(MODEL_PATH) != MODEL_SHA256:
+                raise RuntimeError("yolox_s.onnx on disk fails its checksum; replace models/yolox_s.onnx")
+            _model_verified = True
+        return MODEL_PATH
+    if _time.time() - _model_fail_at < _MODEL_RETRY_SEC:
+        raise RuntimeError("yolox_s.onnx download failed recently; retrying later")
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    logger.info("Downloading %s …", MODEL_URL)
+    try:
         data = urllib.request.urlopen(MODEL_URL, timeout=120).read()
         if hashlib.sha256(data).hexdigest() != MODEL_SHA256:
             raise RuntimeError("yolox_s.onnx checksum mismatch")
-        tmp = MODEL_PATH.with_suffix(".part")
-        tmp.write_bytes(data)
-        os.replace(tmp, MODEL_PATH)
+    except Exception:
+        _model_fail_at = _time.time()
+        raise
+    tmp = MODEL_PATH.with_suffix(".part")
+    tmp.write_bytes(data)
+    os.replace(tmp, MODEL_PATH)
+    _model_verified = True
     return MODEL_PATH
 
 
@@ -211,10 +238,11 @@ def _inside(px: np.ndarray, py: np.ndarray, poly: tuple[tuple[int, int], ...]) -
 def zone_counts(camera: str, jpeg: bytes) -> dict[Zone, float]:
     """Weighted vehicle count for each of the camera's zones."""
     from PIL import Image
-    img = np.asarray(Image.open(io.BytesIO(jpeg)).convert("RGB"))
+    im = Image.open(io.BytesIO(jpeg), formats=("JPEG",))
+    if im.size != (1920, 1080):   # checked before decoding the pixels
+        raise ValueError(f"camera {camera}: unexpected size {im.size[0]}x{im.size[1]}")
+    img = np.asarray(im.convert("RGB"))
     zones = [z for z in ZONES if z.camera == camera]
-    if img.shape[:2] != (1080, 1920):
-        raise ValueError(f"camera {camera}: unexpected size {img.shape[1]}x{img.shape[0]}")
     pts = np.array([p for z in zones for p in z.polygon])
     box = (int(pts[:, 0].min()), int(pts[:, 1].min()), int(pts[:, 0].max()), int(pts[:, 1].max()))
     dets = detect(img, box)
@@ -231,10 +259,19 @@ FEED_URL = "https://api.data.gov.sg/v1/transport/traffic-images"
 UA = {"User-Agent": "Mozilla/5.0 (Kerbside checkpoint traffic)"}
 
 
+IMAGE_PREFIX = "https://images.data.gov.sg/"
+MAX_BYTES = 5 * 1024 * 1024
+
+
 def _get(url: str, headers: dict | None = None, timeout: int = 20) -> bytes:
+    if not url.startswith("https://"):
+        raise ValueError(f"refusing non-https URL: {url[:60]}")
     req = urllib.request.Request(url, headers={**UA, **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+        data = r.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError("response over 5 MB")
+    return data
 
 
 def fetch_frames() -> dict[str, tuple[datetime, bytes]]:
@@ -247,7 +284,10 @@ def fetch_frames() -> dict[str, tuple[datetime, bytes]]:
         if cid in CAMERAS:
             try:
                 taken = datetime.fromisoformat(cam["timestamp"]).astimezone(timezone.utc).replace(tzinfo=None)
-                data = _get(cam["image"])
+                url = str(cam.get("image") or "")
+                if not url.startswith(IMAGE_PREFIX):
+                    raise ValueError(f"unexpected image host: {url[:60]}")
+                data = _get(url)
                 if len(data) > 10_000:   # smaller = error page or blank frame
                     out[cid] = (taken, data)
             except Exception as exc:  # noqa: BLE001 — skip this camera this round
