@@ -16,6 +16,7 @@ alstonshi.com/bus; any other path here redirects there (see old_frontend).
 import asyncio
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
@@ -150,10 +151,25 @@ app.add_middleware(
 )
 
 
+# Request timing: slow requests (1 s or more, until the response starts) are
+# logged at WARNING with the route template, never the raw path, so stop codes,
+# tokens and IPs stay out of it; the rest only at DEBUG.
+SLOW_REQUEST_MS = 1000
+timing_log = logging.getLogger("kerbside.timing")
+
+
 class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Inject defensive HTTP response headers on every reply."""
+    """Inject defensive HTTP response headers on every reply, and time it."""
     async def dispatch(self, request: Request, call_next):
+        t0 = time.perf_counter()
         response: Response = await call_next(request)
+        ms = (time.perf_counter() - t0) * 1000
+        template = getattr(request.scope.get("route"), "path", None) or "(unmatched)"
+        # Routes included under the /api prefix report their router-relative path.
+        if request.scope["path"].startswith("/api/") and not template.startswith("/api"):
+            template = "/api" + template
+        timing_log.log(logging.WARNING if ms >= SLOW_REQUEST_MS else logging.DEBUG,
+                       "%s %s %d %.0f ms", request.method, template, response.status_code, ms)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"

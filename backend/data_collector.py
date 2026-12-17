@@ -42,7 +42,9 @@ charts assume. Raw timestamps remain UTC.
 
 import asyncio
 import logging
+import threading
 import time
+import weakref
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -353,6 +355,63 @@ def persist_arrival_payload(
     return saved
 
 
+# ── Database concurrency ──────────────────────────────────────────────────────
+# All database work here runs in worker threads, never on the event loop (a
+# blocked loop freezes every API request). It is also capped, so the collector
+# and visitors can't drain the connection pool between them: SQLite has a single
+# writer, so more parallel writers only queue on its lock anyway.
+COLLECTOR_DB_SLOTS = 4        # collector writes at once; LTA fetches stay fully parallel
+VISITOR_PERSIST_SLOTS = 3     # visitor snapshots being saved at once; extras are dropped
+_collector_slots: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+_visitor_slots = threading.BoundedSemaphore(VISITOR_PERSIST_SLOTS)
+# One save per stop at a time (striped locks): a visitor snapshot and the collector
+# saving the same stop together both insert the same tracking row and one fails.
+_stop_locks = [threading.Lock() for _ in range(64)]
+
+
+def _stop_lock(stop_code: str) -> threading.Lock:
+    return _stop_locks[hash(stop_code) % len(_stop_locks)]
+
+
+def _collector_slot() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _collector_slots.get(loop)
+    if sem is None:
+        sem = _collector_slots[loop] = asyncio.Semaphore(COLLECTOR_DB_SLOTS)
+    return sem
+
+
+def _persist_locked(stop_code: str, services: list[dict], now: datetime, **kw) -> int:
+    with _stop_lock(stop_code):
+        return persist_arrival_payload(stop_code, services, now, **kw)
+
+
+async def _persist_in_thread(stop_code: str, services: list[dict], now: datetime, **kw) -> int:
+    async with _collector_slot():
+        return await asyncio.to_thread(_persist_locked, stop_code, services, now, **kw)
+
+
+def persist_visitor_payload(stop_code: str, services: list[dict], now: datetime) -> int:
+    """persist_arrival_payload for a visitor's arrivals request (a background
+    task, so already in a worker thread). Bounded and coalesced: while the same
+    stop is being saved, or all VISITOR_PERSIST_SLOTS are busy, this one is
+    skipped. It's spare training data, never worth a queue of waiting threads."""
+    if not _visitor_slots.acquire(blocking=False):
+        logger.debug("Visitor snapshot for %s skipped (busy)", stop_code)
+        return 0
+    try:
+        lock = _stop_lock(stop_code)
+        if not lock.acquire(blocking=False):
+            logger.debug("Visitor snapshot for %s skipped (stop being saved)", stop_code)
+            return 0
+        try:
+            return persist_arrival_payload(stop_code, services, now)
+        finally:
+            lock.release()
+    finally:
+        _visitor_slots.release()
+
+
 # ── Per-stop collection ───────────────────────────────────────────────────────
 
 async def collect_stop(
@@ -364,7 +423,25 @@ async def collect_stop(
         # Failed fetch, not an empty stop: closing every tracked bus on an API
         # hiccup would label them all as arrived.
         return 0
-    return persist_arrival_payload(stop_code, data["Services"], now, track=track)
+    return await _persist_in_thread(stop_code, data["Services"], now, track=track)
+
+
+def _fast_stops(now: datetime) -> list[str]:
+    db = SessionLocal()
+    try:
+        return [
+            code for (code,) in db.query(BusTracking.bus_stop_code)
+            .join(MonitoredStop, MonitoredStop.bus_stop_code == BusTracking.bus_stop_code)
+            .filter(
+                collected_stop_clause(),
+                BusTracking.is_closed.is_(False),
+                BusTracking.last_seen >= now - _LINK_GAP,
+                BusTracking.last_estimate <= now + _FAST_WINDOW,
+            )
+            .distinct()
+        ]
+    finally:
+        db.close()
 
 
 async def start_fast_tracking() -> None:
@@ -378,26 +455,12 @@ async def start_fast_tracking() -> None:
                 continue
             try:
                 now = datetime.now(timezone.utc).replace(tzinfo=None)
-                db = SessionLocal()
-                try:
-                    stops = [
-                        code for (code,) in db.query(BusTracking.bus_stop_code)
-                        .join(MonitoredStop, MonitoredStop.bus_stop_code == BusTracking.bus_stop_code)
-                        .filter(
-                            collected_stop_clause(),
-                            BusTracking.is_closed.is_(False),
-                            BusTracking.last_seen >= now - _LINK_GAP,
-                            BusTracking.last_estimate <= now + _FAST_WINDOW,
-                        )
-                        .distinct()
-                    ]
-                finally:
-                    db.close()
+                stops = await asyncio.to_thread(_fast_stops, now)
                 for code in stops:
                     data = await fetch_arrivals(client, code)
                     if "Services" in data:
-                        persist_arrival_payload(code, data["Services"], now,
-                                                track=True, snapshots=False)
+                        await _persist_in_thread(code, data["Services"], now,
+                                                 track=True, snapshots=False)
             except Exception:
                 logger.exception("Fast tracking cycle failed")
 
@@ -467,6 +530,18 @@ def _prune_old_data() -> None:
 
 # ── Main loop ─────────────────────────────────────────────────────────────────
 
+def _cycle_stops() -> tuple[list[str], list[str]]:
+    db = SessionLocal()
+    try:
+        monitored = [
+            code for (code,) in
+            db.query(MonitoredStop.bus_stop_code).filter(collected_stop_clause())
+        ]
+        return monitored, _rotation_batch(db, exclude=set(monitored))
+    finally:
+        db.close()
+
+
 async def start_data_collection() -> None:
     """
     Infinite async loop.  Runs every COLLECTION_INTERVAL_MINUTES minutes.
@@ -497,15 +572,7 @@ async def start_data_collection() -> None:
             # collection until the service is manually restarted.
             try:
                 now = datetime.now(timezone.utc).replace(tzinfo=None)
-                db = SessionLocal()
-                try:
-                    monitored = [
-                        code for (code,) in
-                        db.query(MonitoredStop.bus_stop_code).filter(collected_stop_clause())
-                    ]
-                    rotation = _rotation_batch(db, exclude=set(monitored))
-                finally:
-                    db.close()
+                monitored, rotation = await asyncio.to_thread(_cycle_stops)
 
                 tasks = (
                     [collect_stop(client, code, now, track=True) for code in monitored]
@@ -536,6 +603,6 @@ async def start_data_collection() -> None:
             # Daily prune
             if time.monotonic() - last_prune >= 24 * 3600:
                 last_prune = time.monotonic()
-                _prune_old_data()
+                await asyncio.to_thread(_prune_old_data)
 
             await asyncio.sleep(interval_sec)

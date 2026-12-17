@@ -420,17 +420,31 @@ def _send(a: PushAlert, title: str, body: str) -> bool | None:
         return False
 
 
+def _load_alerts(db, now: datetime) -> list[PushAlert]:
+    db.query(PushAlert).filter(PushAlert.expires_at < now).delete()
+    db.commit()            # never hold SQLite's write lock across the awaits below
+    return db.query(PushAlert).all()
+
+
+def _finish_pass(db, gone_endpoints: set[str], sent_alerts: list[PushAlert]) -> None:
+    for endpoint in gone_endpoints:
+        db.query(PushAlert).filter_by(endpoint=endpoint).delete()
+    for a in sent_alerts:
+        if a.endpoint not in gone_endpoints:
+            db.delete(a)
+    db.commit()            # also saves the tracking fields _decide updated
+
+
 async def run_once() -> int:
-    """One pass over pending alerts. Returns how many were sent."""
+    """One pass over pending alerts. Returns how many were sent. Every DB step
+    runs in a worker thread, so a busy database can't freeze the event loop."""
     from api_routes import _call_lta
     db = SessionLocal()
     sent = 0
     try:
         now = datetime.utcnow()
-        db.query(PushAlert).filter(PushAlert.expires_at < now).delete()
-        alerts = db.query(PushAlert).all()
+        alerts = await asyncio.to_thread(_load_alerts, db, now)
         if not alerts:
-            db.commit()
             return 0
         needed = {s for a in alerts if a.kind != "checkpoint" for s in (a.watch_stop, a.board_stop) if s}
         payloads: dict[str, dict] = {}
@@ -439,9 +453,13 @@ async def run_once() -> int:
                 payloads[stop], _ = await _call_lta(stop)
             except Exception:  # noqa: BLE001 — skip this stop this round
                 pass
+        gone: set[str] = set()
+        sent_alerts: list[PushAlert] = []
         for a in alerts:
+            if a.endpoint in gone:
+                continue
             if a.kind == "checkpoint":
-                decision = _decide_checkpoint(a, db)
+                decision = await asyncio.to_thread(_decide_checkpoint, a, db)
             else:
                 stops = {s: _buses(payloads[s], a.service_no) for s in (a.watch_stop, a.board_stop) if s and s in payloads}
                 decision = _decide(a, stops, now)
@@ -450,11 +468,11 @@ async def run_once() -> int:
             _, title, body = decision
             ok = await asyncio.to_thread(_send, a, title, body)
             if ok is None:
-                db.query(PushAlert).filter_by(endpoint=a.endpoint).delete()
+                gone.add(a.endpoint)
             elif ok:
-                db.delete(a)
+                sent_alerts.append(a)
                 sent += 1
-        db.commit()
+        await asyncio.to_thread(_finish_pass, db, gone, sent_alerts)
     finally:
         db.close()
     return sent
