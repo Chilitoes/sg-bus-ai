@@ -30,7 +30,7 @@ from sqlalchemy.orm import Session
 
 from auth_routes import get_current_user
 from config import LTA_API_KEY, LTA_BASE_URL
-from database import SavedCarpark, User, get_db
+from database import SavedCarpark, SessionLocal, User, get_db
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -185,19 +185,29 @@ def _valid_cp_id(cid: str) -> str:
     return cid
 
 
+def _saved_rows(user: User) -> list[tuple[str, str | None]]:
+    # user.id is read here too: get_current_user committed, so it reloads from the DB.
+    db = SessionLocal()
+    try:
+        return [(r.carpark_id, r.name) for r in
+                db.query(SavedCarpark).filter_by(user_id=user.id).order_by(SavedCarpark.added_at.desc()).all()]
+    finally:
+        db.close()
+
+
 @router.get("/saved-carparks")
-async def saved_carparks(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
-    rows = db.query(SavedCarpark).filter_by(user_id=user.id).order_by(SavedCarpark.added_at.desc()).all()
+async def saved_carparks(user: User = Depends(get_current_user)) -> dict:
+    rows = await asyncio.to_thread(_saved_rows, user)   # DB work off the event loop
     try:
         cps, fetched_at, stale = await _carparks()
     except HTTPException:  # LTA unreachable and nothing cached: still list them
         cps, fetched_at, stale = {}, None, True
     out = []
-    for r in rows:
-        live = cps.get(r.carpark_id)
-        out.append({**(live or {"id": r.carpark_id, "name": r.name or r.carpark_id,
+    for carpark_id, name in rows:
+        live = cps.get(carpark_id)
+        out.append({**(live or {"id": carpark_id, "name": name or carpark_id,
                                  "area": "", "agency": "", "lat": None, "lng": None, "lots": {}}),
-                    "saved_name": r.name, "live": live is not None})
+                    "saved_name": name, "live": live is not None})
     return {"updated_at": fetched_at, "stale": stale, "results": out}
 
 

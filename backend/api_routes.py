@@ -20,6 +20,7 @@ GET  /api/data                       Database overview for the Data tab
 """
 
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import itertools
@@ -29,7 +30,6 @@ import threading
 import time as _time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
-from typing import Any
 
 # Simple in-process rate-limiter for the anonymous feedback endpoint.
 # Keyed by client IP; 5 submissions per hour per IP.
@@ -42,7 +42,7 @@ import pydantic
 import re as _re
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Path, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import case, func, or_, text
+from sqlalchemy import case, func, text
 
 _STOP_CODE_RE = _re.compile(r"^[A-Za-z0-9]{1,10}$")
 # SG bus service numbers are short alphanumerics, e.g. "15", "858A", "NR7", "10e".
@@ -64,10 +64,10 @@ from sqlalchemy.orm import Session
 import checkpoint_scorer
 from auth_routes import _client_ip, get_current_user, get_optional_user, require_admin
 from config import LTA_API_KEY, LTA_ARRIVAL_ENDPOINT, LTA_BASE_URL, DATABASE_URL
-from data_collector import persist_arrival_payload
+from data_collector import persist_visitor_payload
 from fastapi.responses import Response
 from stop_search_rank import rank_stops
-from database import BusArrivalRecord, BusRoute, BusStop, BusTracking, DailyActivity, Feedback, MonitoredStop, SavedJourney, SessionLocal, SystemNotification, User, UserFavourite, UserSession, collected_stop_clause, get_db, token_hash
+from database import BusArrivalRecord, BusRoute, BusStop, BusTracking, DailyActivity, Feedback, MonitoredStop, SavedJourney, SessionLocal, SystemNotification, User, UserFavourite, UserSession, collected_stop_clause, get_db, get_db_connected, token_hash
 from ml_model import model as global_model
 
 logger = logging.getLogger(__name__)
@@ -237,11 +237,94 @@ async def _call_lta(stop_code: str) -> tuple[dict, bool]:
 
 # ── Arrivals ──────────────────────────────────────────────────────
 
+# The stop's coordinates and its 30-day per-service reliability are extras on
+# top of the live LTA times. They come from the database, which can be busy (the
+# collector, other visitors, a slow cold read on the HDD), so arrivals never wait
+# long for them: they're computed in a small thread pool, shared by concurrent
+# requests for the same stop, cached, and skipped when they take longer than
+# _EXTRAS_WAIT_SEC. A skipped computation still finishes in the background and
+# fills the cache for the next request.
+_EXTRAS_WAIT_SEC = 1.5
+_RELIABILITY_TTL = 300.0           # the collector adds data every 5 minutes
+_COORDS_CACHE_MAX = 8000           # ~5,000 stops in Singapore
+_reliability_cache: dict[str, tuple[float, dict[str, dict]]] = {}
+_coords_cache: dict[str, tuple[float | None, float | None]] = {}
+_extras_inflight: dict[str, concurrent.futures.Future] = {}
+_extras_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="arrival-extras")
+
+
+def _stop_extras_from_db(stop_code: str, now: datetime) -> tuple[dict[str, dict], tuple[float | None, float | None]]:
+    """Reliability by service and (lat, lng) for one stop, with its own session."""
+    db = SessionLocal()
+    try:
+        # "On time" = actual arrival within 2 minutes of the LTA estimate.
+        rel_rows = (
+            db.query(
+                BusArrivalRecord.bus_service,
+                func.avg(BusArrivalRecord.delay_seconds).label("avg_delay"),
+                func.avg(func.abs(BusArrivalRecord.delay_seconds)).label("mae"),
+                func.count().label("n"),
+                func.avg(
+                    case((func.abs(BusArrivalRecord.delay_seconds) <= 120, 1.0), else_=0.0)
+                ).label("on_time"),
+            )
+            .filter(
+                BusArrivalRecord.bus_stop_code == stop_code,
+                BusArrivalRecord.delay_seconds.isnot(None),
+                BusArrivalRecord.collection_time >= now - timedelta(days=30),
+            )
+            .group_by(BusArrivalRecord.bus_service)
+            .all()
+        )
+        reliability = {
+            r.bus_service: {
+                "avg_delay_sec": round(r.avg_delay, 1),
+                # Mean absolute error: typical spread of actual vs LTA timing,
+                # i.e. "predictions usually accurate to ±X". Unlike avg_delay,
+                # early/late don't cancel out, so it reads as a confidence band.
+                "mae_sec":       round(r.mae, 1),
+                "on_time_pct":   round(r.on_time * 100),
+                "samples":       r.n,
+            }
+            for r in rel_rows
+            if r.n >= 20  # need enough samples to be meaningful
+        }
+        coords = _coords_cache.get(stop_code)
+        if coords is None:
+            row = db.query(BusStop.latitude, BusStop.longitude).filter_by(bus_stop_code=stop_code).first()
+            coords = (row.latitude, row.longitude) if row else (None, None)
+            if row and len(_coords_cache) < _COORDS_CACHE_MAX:
+                _coords_cache[stop_code] = coords
+        _reliability_cache[stop_code] = (_time.monotonic(), reliability)
+        return reliability, coords
+    finally:
+        db.close()
+
+
+async def _stop_extras(stop_code: str, now: datetime) -> tuple[dict[str, dict], tuple[float | None, float | None]]:
+    """Cached extras, or a fresh computation if it finishes within _EXTRAS_WAIT_SEC;
+    otherwise whatever is cached (possibly nothing)."""
+    cached = _reliability_cache.get(stop_code)
+    coords = _coords_cache.get(stop_code)
+    if cached and coords and _time.monotonic() - cached[0] < _RELIABILITY_TTL:
+        return cached[1], coords
+    fut = _extras_inflight.get(stop_code)
+    if fut is None:
+        fut = _extras_pool.submit(_stop_extras_from_db, stop_code, now)
+        _extras_inflight[stop_code] = fut
+        fut.add_done_callback(lambda _f: _extras_inflight.pop(stop_code, None))
+    try:
+        # shield: a timeout here must not cancel the shared computation.
+        return await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(fut)), _EXTRAS_WAIT_SEC)
+    except Exception as exc:  # timeout, DB busy or locked: stats are a bonus
+        logger.info("Arrival extras for %s skipped: %s", stop_code, type(exc).__name__)
+        return (cached[1] if cached else {}), (coords or (None, None))
+
+
 @router.get("/arrivals/{stop_code}")
 async def get_arrivals(
     background_tasks: BackgroundTasks,
     stop_code: str = Path(..., max_length=10),
-    db: Session = Depends(get_db),
 ) -> dict:
     stop_code = _check_stop_code(stop_code)
     """
@@ -285,44 +368,12 @@ async def get_arrivals(
     # snapshot, at zero extra LTA API cost. Cache hits are the same snapshot we
     # already persisted moments ago, so skip them to avoid duplicate rows.
     if is_fresh:
-        background_tasks.add_task(persist_arrival_payload, stop_code, services, now)
+        background_tasks.add_task(persist_visitor_payload, stop_code, services, now)
     background_tasks.add_task(_inc_activity, "arrivals", stop_code)
 
-    # Per-service reliability from 30 days of collected ground truth at this stop.
-    # "On time" = actual arrival within 2 minutes of the LTA estimate.
-    reliability: dict[str, dict] = {}
-    try:
-        rel_rows = (
-            db.query(
-                BusArrivalRecord.bus_service,
-                func.avg(BusArrivalRecord.delay_seconds).label("avg_delay"),
-                func.avg(func.abs(BusArrivalRecord.delay_seconds)).label("mae"),
-                func.count().label("n"),
-                func.avg(
-                    case((func.abs(BusArrivalRecord.delay_seconds) <= 120, 1.0), else_=0.0)
-                ).label("on_time"),
-            )
-            .filter(
-                BusArrivalRecord.bus_stop_code == stop_code,
-                BusArrivalRecord.delay_seconds.isnot(None),
-                BusArrivalRecord.collection_time >= now - timedelta(days=30),
-            )
-            .group_by(BusArrivalRecord.bus_service)
-            .all()
-        )
-        for r in rel_rows:
-            if r.n >= 20:  # need enough samples to be meaningful
-                reliability[r.bus_service] = {
-                    "avg_delay_sec": round(r.avg_delay, 1),
-                    # Mean absolute error: typical spread of actual vs LTA timing,
-                    # i.e. "predictions usually accurate to ±X". Unlike avg_delay,
-                    # early/late don't cancel out, so it reads as a confidence band.
-                    "mae_sec":       round(r.mae, 1),
-                    "on_time_pct":   round(r.on_time * 100),
-                    "samples":       r.n,
-                }
-    except Exception:
-        pass  # stats are a bonus; never break arrivals over them
+    # Per-service reliability from 30 days of collected ground truth at this
+    # stop, and the stop's coordinates: never waited on for long (_stop_extras).
+    reliability, (stop_lat, stop_lng) = await _stop_extras(stop_code, now)
 
     result_services = []
     for svc in services:
@@ -394,13 +445,12 @@ async def get_arrivals(
                 "buses":       buses,
             })
 
-    stop_row = db.query(BusStop).filter_by(bus_stop_code=stop_code).first()
     return {
         "bus_stop_code":  stop_code,
         "fetched_at":     now.isoformat(),
         "fetched_at_sgt": _sgt_iso(now),
-        "latitude":       stop_row.latitude  if stop_row else None,
-        "longitude":      stop_row.longitude if stop_row else None,
+        "latitude":       stop_lat,
+        "longitude":      stop_lng,
         "services":       result_services,
     }
 
@@ -847,57 +897,70 @@ async def sync_stops(admin: User = Depends(require_admin)) -> dict:
     return await _sync_stops_impl()
 
 
+async def _lta_pages(path: str) -> list[list[dict]]:
+    """All pages of an LTA DataMall list (500 rows each)."""
+    headers = {"AccountKey": LTA_API_KEY}
+    url = f"{LTA_BASE_URL}/{path}"
+    pages: list[list[dict]] = []
+    skip = 0
+    async with httpx.AsyncClient(timeout=30) as client:
+        while True:
+            resp = await client.get(url, headers=headers, params={"$skip": skip})
+            resp.raise_for_status()
+            rows = resp.json().get("value", [])
+            if not rows:
+                break
+            pages.append(rows)
+            skip += 500
+            if len(rows) < 500:
+                break
+    return pages
+
+
+def _upsert_stops(pages: list[list[dict]]) -> int:
+    """Write the stop directory; runs in a worker thread (thousands of rows)."""
+    total = 0
+    db = SessionLocal()
+    try:
+        # Preload existing rows once. A per-row SELECT here is ~5,000
+        # queries every startup (this runs in lifespan) — the dict lookup
+        # cuts the sync from thousands of round-trips to one.
+        by_code: dict[str, BusStop] = {
+            b.bus_stop_code: b for b in db.query(BusStop).all()
+        }
+        for stops in pages:
+            for s in stops:
+                code = s.get("BusStopCode", "")
+                if not code:
+                    continue
+                existing = by_code.get(code)
+                if existing:
+                    existing.description = s.get("Description")
+                    existing.road_name   = s.get("RoadName")
+                    existing.latitude    = s.get("Latitude")
+                    existing.longitude   = s.get("Longitude")
+                    existing.synced_at   = datetime.utcnow()
+                else:
+                    row = BusStop(
+                        bus_stop_code = code,
+                        description   = s.get("Description"),
+                        road_name     = s.get("RoadName"),
+                        latitude      = s.get("Latitude"),
+                        longitude     = s.get("Longitude"),
+                    )
+                    db.add(row)
+                    by_code[code] = row
+                total += 1
+            db.commit()
+    finally:
+        db.close()
+    return total
+
+
 async def _sync_stops_impl() -> dict:
     """Internal implementation — also called at startup without auth."""
-    headers = {"AccountKey": LTA_API_KEY}
-    url     = f"{LTA_BASE_URL}/BusStops"
-    total   = 0
-    skip    = 0
-
-    async with httpx.AsyncClient(timeout=30) as client:
-        db = get_db().__next__()  # raw session for bulk upsert
-        try:
-            # Preload existing rows once. A per-row SELECT here is ~5,000
-            # queries every startup (this runs in lifespan) — the dict lookup
-            # cuts the sync from thousands of round-trips to one.
-            by_code: dict[str, BusStop] = {
-                b.bus_stop_code: b for b in db.query(BusStop).all()
-            }
-            while True:
-                resp = await client.get(url, headers=headers, params={"$skip": skip})
-                resp.raise_for_status()
-                stops = resp.json().get("value", [])
-                if not stops:
-                    break
-                for s in stops:
-                    code = s.get("BusStopCode", "")
-                    if not code:
-                        continue
-                    existing = by_code.get(code)
-                    if existing:
-                        existing.description = s.get("Description")
-                        existing.road_name   = s.get("RoadName")
-                        existing.latitude    = s.get("Latitude")
-                        existing.longitude   = s.get("Longitude")
-                        existing.synced_at   = datetime.utcnow()
-                    else:
-                        row = BusStop(
-                            bus_stop_code = code,
-                            description   = s.get("Description"),
-                            road_name     = s.get("RoadName"),
-                            latitude      = s.get("Latitude"),
-                            longitude     = s.get("Longitude"),
-                        )
-                        db.add(row)
-                        by_code[code] = row
-                    total += 1
-                db.commit()
-                skip += 500
-                if len(stops) < 500:
-                    break
-        finally:
-            db.close()
-
+    pages = await _lta_pages("BusStops")
+    total = await asyncio.to_thread(_upsert_stops, pages)
     return {"status": "ok", "stops_synced": total}
 
 
@@ -961,6 +1024,12 @@ class _RouteGraph:
 
     def invalidate(self):
         self._loaded = False
+
+    async def ensure_loaded(self, db: Session) -> None:
+        """Load the ~26,000-row graph in a worker thread (not on the event loop)
+        the first time it's needed. The session isn't used elsewhere meanwhile."""
+        if not self._loaded:
+            await asyncio.to_thread(self.load, db)
 
     def find_journeys(self, from_stop: str, to_stop: str, db: Session) -> list[dict]:
         if not self._loaded:
@@ -1048,57 +1117,50 @@ class _RouteGraph:
 _route_graph = _RouteGraph()
 
 
+def _upsert_routes(pages: list[list[dict]]) -> int:
+    """Write the route graph; runs in a worker thread (~26,000 rows)."""
+    total = 0
+    db_raw = SessionLocal()
+    try:
+        # Preload existing rows once — the route graph is ~26,000 rows, so
+        # a per-row SELECT made this endpoint take minutes.
+        by_key: dict[tuple, BusRoute] = {
+            (b.service_no, b.direction, b.stop_sequence): b
+            for b in db_raw.query(BusRoute).all()
+        }
+        for rows in pages:
+            for r in rows:
+                svc = r.get("ServiceNo", "")
+                direction = r.get("Direction", 1)
+                seq = r.get("StopSequence", 0)
+                code = r.get("BusStopCode", "")
+                if not svc or not code:
+                    continue
+                existing = by_key.get((svc, direction, seq))
+                if existing:
+                    existing.bus_stop_code = code
+                    existing.distance_km = r.get("Distance")
+                    existing.synced_at = datetime.utcnow()
+                else:
+                    row = BusRoute(
+                        service_no=svc, direction=direction,
+                        stop_sequence=seq, bus_stop_code=code,
+                        distance_km=r.get("Distance"),
+                    )
+                    db_raw.add(row)
+                    by_key[(svc, direction, seq)] = row
+                total += 1
+            db_raw.commit()
+    finally:
+        db_raw.close()
+    return total
+
+
 @router.post("/routes/sync")
 async def sync_routes(admin: User = Depends(require_admin)) -> dict:
     """Sync the full LTA bus route graph (all services × all stops) into the DB. Admin only."""
-    headers = {"AccountKey": LTA_API_KEY}
-    url = f"{LTA_BASE_URL}/BusRoutes"
-    total = 0
-    skip = 0
-
-    async with httpx.AsyncClient(timeout=30) as client:
-        db_raw = get_db().__next__()
-        try:
-            # Preload existing rows once — the route graph is ~26,000 rows, so
-            # a per-row SELECT made this endpoint take minutes.
-            by_key: dict[tuple, BusRoute] = {
-                (b.service_no, b.direction, b.stop_sequence): b
-                for b in db_raw.query(BusRoute).all()
-            }
-            while True:
-                resp = await client.get(url, headers=headers, params={"$skip": skip})
-                resp.raise_for_status()
-                rows = resp.json().get("value", [])
-                if not rows:
-                    break
-                for r in rows:
-                    svc = r.get("ServiceNo", "")
-                    direction = r.get("Direction", 1)
-                    seq = r.get("StopSequence", 0)
-                    code = r.get("BusStopCode", "")
-                    if not svc or not code:
-                        continue
-                    existing = by_key.get((svc, direction, seq))
-                    if existing:
-                        existing.bus_stop_code = code
-                        existing.distance_km = r.get("Distance")
-                        existing.synced_at = datetime.utcnow()
-                    else:
-                        row = BusRoute(
-                            service_no=svc, direction=direction,
-                            stop_sequence=seq, bus_stop_code=code,
-                            distance_km=r.get("Distance"),
-                        )
-                        db_raw.add(row)
-                        by_key[(svc, direction, seq)] = row
-                    total += 1
-                db_raw.commit()
-                skip += 500
-                if len(rows) < 500:
-                    break
-        finally:
-            db_raw.close()
-
+    pages = await _lta_pages("BusRoutes")
+    total = await asyncio.to_thread(_upsert_routes, pages)
     _route_graph.invalidate()
     return {"status": "ok", "routes_synced": total}
 
@@ -1144,7 +1206,7 @@ async def plan_journey(
     from_code: str = Query(..., max_length=10, description="Origin bus stop code"),
     to_code: str = Query(..., max_length=10, description="Destination bus stop code"),
     depart_at: str | None = Query(None, max_length=40, description="Plan for a future SGT time 'YYYY-MM-DDTHH:MM'"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db_connected),  # pool wait off the event loop
 ) -> dict:
     """
     Plan a journey between two bus stops.
@@ -1178,6 +1240,7 @@ async def plan_journey(
     from_info = stop_info(from_code)
     to_info   = stop_info(to_code)
 
+    await _route_graph.ensure_loaded(db)
     raw_options = _route_graph.find_journeys(from_code, to_code, db)
     if not raw_options:
         return {
@@ -1404,7 +1467,7 @@ async def plan_multimodal(
     from_name: str   = Query("Origin", max_length=200),
     to_name:   str   = Query("Destination", max_length=200),
     depart_at: str | None = Query(None, max_length=40, description="Plan for a future SGT time 'YYYY-MM-DDTHH:MM'"),
-    db: Session = Depends(get_db),
+    db: Session = Depends(get_db_connected),  # pool wait off the event loop
 ) -> dict:
     """
     Plan a journey between two coordinates using bus and/or MRT.
@@ -1456,6 +1519,9 @@ async def plan_multimodal(
 
     now, sgt, is_future, planned_for = _resolve_plan_time(depart_at)
     route_count = db.query(func.count(BusRoute.id)).scalar() or 0
+
+    if route_count:
+        await _route_graph.ensure_loaded(db)
 
     # ── Phase 1: collect raw route plans ─────────────────────
     # Bus: try top-4 origin stops × all dest stops within 900 m

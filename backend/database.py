@@ -39,7 +39,20 @@ from config import DATABASE_URL
 
 # ── Engine & session ──────────────────────────────────────────────────────────
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args)
+# Connection pool. SQLite connections are cheap file handles and WAL lets readers
+# run side by side, so the pool is sized to the work that can really hold one at
+# once rather than to the database: 10 kept open (each keeps its page cache warm,
+# which matters on the HDD) plus up to 20 for bursts, still below the 40 worker
+# threads that run sync endpoints. Writes queue on SQLite's single writer lock
+# (busy_timeout below), not on the pool. A request that still finds the pool empty
+# gives up after 10 s (SQLAlchemy's default is 30 s): it waits in a worker thread,
+# never on the event loop, and a fast 500 beats a long hang.
+POOL_SIZE, POOL_MAX_OVERFLOW, POOL_TIMEOUT_SEC = 10, 20, 10
+engine = create_engine(
+    DATABASE_URL, connect_args=connect_args,
+    **({"pool_size": POOL_SIZE, "max_overflow": POOL_MAX_OVERFLOW, "pool_timeout": POOL_TIMEOUT_SEC}
+       if DATABASE_URL.startswith("sqlite") and ":memory:" not in DATABASE_URL else {}),
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
@@ -426,6 +439,19 @@ def get_db():
     """FastAPI dependency that yields a DB session and closes it afterwards."""
     db = SessionLocal()
     try:
+        yield db
+    finally:
+        db.close()
+
+
+def get_db_connected():
+    """get_db for async endpoints that still run queries themselves: the pool
+    checkout happens here, in FastAPI's worker thread, so waiting for a free
+    connection can never freeze the event loop. The session then keeps that
+    connection until the request ends."""
+    db = SessionLocal()
+    try:
+        db.connection()
         yield db
     finally:
         db.close()

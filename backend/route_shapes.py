@@ -150,8 +150,31 @@ async def _build_direction(stops: list[tuple[str, float, float]]) -> tuple[list,
     return coords, stop_index, straight
 
 
+def _save_shape(service_no: str, results: dict) -> None:
+    db = SessionLocal()
+    try:
+        db.query(RouteShape).filter_by(service_no=service_no).delete()
+        for d, (coords, idx, straight) in results.items():
+            db.add(RouteShape(service_no=service_no, direction=d, coords=json.dumps(coords, separators=(",", ":")),
+                              stop_index=json.dumps(idx), straight_legs=straight))
+        db.commit()
+    finally:
+        db.close()
+
+
+def _saved_shape(service_no: str) -> list[dict]:
+    db = SessionLocal()
+    try:
+        rows = db.query(RouteShape).filter_by(service_no=service_no).order_by(RouteShape.direction).all()
+        return [{"direction": r.direction, "coords": json.loads(r.coords), "stop_index": json.loads(r.stop_index)}
+                for r in rows]
+    finally:
+        db.close()
+
+
+# The DB parts below run in worker threads so they never hold up the event loop.
 async def _compute(service_no: str) -> None:
-    by_dir = _stops_for(service_no)
+    by_dir = await asyncio.to_thread(_stops_for, service_no)
     if not by_dir:
         raise ValueError("no stops")
     results = {}
@@ -162,15 +185,7 @@ async def _compute(service_no: str) -> None:
         raise ValueError("too few stops")
     if all(st == len(by_dir[d]) - 1 for d, (_, _, st) in results.items()):
         raise RuntimeError("OSRM gave nothing usable")   # don't cache an all-straight shape
-    db = SessionLocal()
-    try:
-        db.query(RouteShape).filter_by(service_no=service_no).delete()
-        for d, (coords, idx, straight) in results.items():
-            db.add(RouteShape(service_no=service_no, direction=d, coords=json.dumps(coords, separators=(",", ":")),
-                              stop_index=json.dumps(idx), straight_legs=straight))
-        db.commit()
-    finally:
-        db.close()
+    await asyncio.to_thread(_save_shape, service_no, results)
     logger.info("Route shape for %s: %s", service_no,
                 ", ".join(f"dir {d} {len(c)} pts ({s} straight legs)" for d, (c, _, s) in results.items()))
 
@@ -201,15 +216,10 @@ def _enqueue(svc: str) -> None:
 @router.get("/routes/{service_no}/shape")
 async def route_shape(service_no: str = Path(..., max_length=8, pattern=r"^[0-9A-Za-z]{1,8}$")):
     svc = service_no.upper()
-    db = SessionLocal()
-    try:
-        rows = db.query(RouteShape).filter_by(service_no=svc).order_by(RouteShape.direction).all()
-    finally:
-        db.close()
-    if rows:
-        return {"service_no": svc, "directions": [
-            {"direction": r.direction, "coords": json.loads(r.coords), "stop_index": json.loads(r.stop_index)} for r in rows]}
-    if not _stops_for(svc):
+    directions = await asyncio.to_thread(_saved_shape, svc)
+    if directions:
+        return {"service_no": svc, "directions": directions}
+    if not await asyncio.to_thread(_stops_for, svc):
         raise HTTPException(status_code=404, detail="Unknown service")
     _enqueue(svc)
     return JSONResponse(status_code=202, content={"pending": True})
