@@ -15,15 +15,15 @@ from database import SessionLocal, SystemNotification
 logger = logging.getLogger(__name__)
 
 RELEASE_NOTE = {
-    "title": "New: live 3D buses on the map",
+    "title": "New: a realistic 3D Singapore",
     "level": "update",
     "body": (
-        "See your bus driving towards your stop, on a 3D map.\n"
-        "• Buses near you show up straight away\n"
-        "• Tap a bus in the timeline to find it on the map\n"
-        "• Bus route: see every stop, and get pinged one stop before yours\n"
-        "• Alerts now arrive even with the app closed\n"
-        "[img:whats-new/live-buses.webp]"
+        "The map got a big upgrade.\n"
+        "• Real-looking buildings, roads and trees, with lights on in dark mode\n"
+        "• New 3D buses in different designs. Tap one to follow it\n"
+        "• See how full your bus is: seats free, standing room or crowded, shown with people inside\n"
+        "• Tap a carpark and the map zooms in on it\n"
+        "[img:whats-new/3d-city.webp]"
     ),
 }
 
