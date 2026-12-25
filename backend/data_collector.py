@@ -502,37 +502,41 @@ def _rotation_batch(db: Session, exclude: set[str]) -> list[str]:
 
 # ── Data hygiene ──────────────────────────────────────────────────────────────
 
+_PRUNE_LOOKBACK_DAYS = 30
+_PRUNE_BATCH = 1000
+
+
 def _prune_old_data() -> None:
     """Drop unlabeled snapshots and stale tracking rows so the SQLite file
-    doesn't grow without bound (rotation + passive collection add volume)."""
+    doesn't grow without bound (rotation + passive collection add volume).
+
+    Looks the rows up first and deletes them in small steps: one big delete locked the
+    database for a minute or more, and the readings of that minute were lost."""
+    now = datetime.utcnow()
+    cutoff_records  = now - timedelta(days=_PRUNE_UNLABELED_DAYS)
+    cutoff_tracking = now - timedelta(days=_PRUNE_TRACKING_DAYS)
+    rec, trk = BusArrivalRecord, BusTracking
     db = SessionLocal()
     try:
-        cutoff_records  = datetime.utcnow() - timedelta(days=_PRUNE_UNLABELED_DAYS)
-        cutoff_tracking = datetime.utcnow() - timedelta(days=_PRUNE_TRACKING_DAYS)
-        n1 = (
-            db.query(BusArrivalRecord)
-            .filter(
-                BusArrivalRecord.delay_seconds.is_(None),
-                BusArrivalRecord.collection_time < cutoff_records,
-            )
-            .delete(synchronize_session=False)
-        )
-        n2 = (
-            db.query(BusTracking)
-            .filter(BusTracking.is_closed.is_(True), BusTracking.first_seen < cutoff_tracking)
-            .delete(synchronize_session=False)
-        )
-        # Open rows that never closed (one-off passive queries, discontinued
-        # services, deactivated stops) would otherwise accumulate forever.
-        n3 = (
-            db.query(BusTracking)
-            .filter(BusTracking.is_closed.is_(False), BusTracking.last_seen < cutoff_tracking)
-            .delete(synchronize_session=False)
-        )
-        db.commit()
-        if n1 or n2 or n3:
-            logger.info("Pruned %d unlabeled records, %d closed + %d stale-open tracking rows",
-                        n1, n2, n3)
+        done = []
+        for table, *where in (
+            # Runs daily, so anything older than the look-back is already gone.
+            (rec, rec.delay_seconds.is_(None), rec.collection_time < cutoff_records,
+             rec.collection_time >= cutoff_records - timedelta(days=_PRUNE_LOOKBACK_DAYS)),
+            (trk, trk.is_closed.is_(True), trk.first_seen < cutoff_tracking),
+            # Open rows that never closed (one-off passive queries, discontinued
+            # services, deactivated stops) would otherwise accumulate forever.
+            (trk, trk.is_closed.is_(False), trk.last_seen < cutoff_tracking),
+        ):
+            ids = [i for (i,) in db.query(table.id).filter(*where)]
+            db.rollback()       # ends the read, so the write-ahead log can be tidied
+            for k in range(0, len(ids), _PRUNE_BATCH):
+                db.query(table).filter(table.id.in_(ids[k:k + _PRUNE_BATCH])).delete(synchronize_session=False)
+                db.commit()
+                time.sleep(0.05)    # let waiting writers in
+            done.append(len(ids))
+        if any(done):
+            logger.info("Pruned %d unlabeled records, %d closed + %d stale-open tracking rows", *done)
     except Exception as exc:
         logger.error("Prune failed: %s", exc)
         db.rollback()

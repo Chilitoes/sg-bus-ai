@@ -4,7 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest import mock
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///" + os.path.join(tempfile.mkdtemp(), "t.db"))
@@ -67,6 +67,36 @@ class Columns(unittest.TestCase):
 
     def test_no_position(self):
         self.assertEqual([dc._coord(v) for v in ("0", "", None, "1.4181277")], [None, None, None, 1.418128])
+
+
+class Prune(unittest.TestCase):
+    def test_only_old_rows_without_a_label_go_and_others_can_write_meanwhile(self):
+        from sqlalchemy.orm import sessionmaker
+        path = os.path.join(tempfile.mkdtemp(), "p.db")
+        engine = create_engine("sqlite:///" + path, connect_args={"timeout": 5})
+        database.Base.metadata.create_all(engine)
+        Session, now, R, T = sessionmaker(bind=engine), datetime.utcnow(), database.BusArrivalRecord, database.BusTracking
+        with Session() as db:
+            for n, days, delay in ((2500, 61, None), (40, 61, 12.0), (30, 59, None)):
+                t = now - timedelta(days=days)
+                db.add_all([R(bus_stop_code="1", bus_service="7", collection_time=t, estimated_arrival=t, wait_seconds=60, delay_seconds=delay,
+                              hour_of_day=1, day_of_week=1) for _ in range(n)])
+            for days, closed in ((91, True), (91, False), (5, True), (5, False)):
+                t = now - timedelta(days=days)
+                db.add(T(bus_stop_code="1", bus_service="7", arrival_key=t + timedelta(hours=closed), first_seen=t, last_seen=t, first_estimate=t, last_estimate=t, is_closed=closed))
+            db.commit()
+        writes = []
+
+        def pause(_):
+            with engine.begin() as c:       # fails at once if the clean-up still holds the database
+                c.execute(text("PRAGMA busy_timeout=0"))
+                c.execute(text("UPDATE bus_tracking SET bus_service='8'"))
+            writes.append(1)
+        with mock.patch.object(dc, "SessionLocal", Session), mock.patch.object(dc.time, "sleep", pause):
+            dc._prune_old_data()
+        with Session() as db:
+            self.assertEqual((db.query(R).count(), db.query(T).count()), (70, 2))
+        self.assertEqual(len(writes), 5)
 
 
 if __name__ == "__main__":
