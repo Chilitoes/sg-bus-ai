@@ -40,6 +40,11 @@ class RouteLines(unittest.TestCase):
         self.assertEqual(rs._ready_lines("2", {1: stops, 9: stops}), [])
         self.assertEqual(rs._ready_lines("NOPE", {1: stops}), [])
 
+    def test_damaged_entry(self):
+        for bad in ("%%%", "AAAA", base64.b64encode(zlib.compress(b"{no")).decode()):
+            rs._lines = {"2|1": bad}
+            self.assertEqual(rs._ready_lines("2", {1: stops_of("2|1")}), [])
+
     def test_missing_or_broken_file(self):
         with tempfile.TemporaryDirectory() as d:
             for text in (None, "{broken"):

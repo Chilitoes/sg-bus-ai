@@ -200,7 +200,11 @@ def _ready_lines(service_no: str, by_dir: dict[int, list]) -> list[dict]:
         packed = _lines.get(f"{service_no}|{d}")
         if not packed:
             return []
-        way = json.loads(zlib.decompress(base64.b64decode(packed)))
+        try:
+            way = json.loads(zlib.decompress(base64.b64decode(packed)))
+        except (ValueError, zlib.error) as exc:
+            logger.warning("Damaged route line for %s: %s", service_no, exc)
+            return []
         if way["stops"] != [code for code, _, _ in stops]:
             return []
         lat = lng = 0
@@ -215,6 +219,7 @@ def _ready_lines(service_no: str, by_dir: dict[int, list]) -> list[dict]:
 
 def _shape_now(service_no: str) -> tuple[list[dict], bool]:
     """What there is for a service right now, and whether LTA knows it at all."""
+    service_no = service_no.upper()
     by_dir = _stops_for(service_no)
     return _ready_lines(service_no, by_dir) or _saved_shape(service_no), bool(by_dir)
 
