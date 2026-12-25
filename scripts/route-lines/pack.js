@@ -1,0 +1,4 @@
+// route_lines.json for the API: one line per direction, packed on its own so the server only unpacks what is asked for
+const fs = require('fs'), zlib = require('zlib'), S = JSON.parse(fs.readFileSync('stops.json')); let R = {}; for (let i = 0; i < 4; i++) Object.assign(R, JSON.parse(fs.readFileSync(`new_${i}.json`))); Object.assign(R, JSON.parse(fs.readFileSync('fixed_0.json')));
+const rows = Object.keys(S).map((k) => { const r = R[k], e = [], o = [0, 0]; for (const [a, b] of r.c) { const q = [Math.round(a * 1e6), Math.round(b * 1e6)]; e.push(q[0] - o[0], q[1] - o[1]); o[0] = q[0]; o[1] = q[1]; } return `${JSON.stringify(k)}:${JSON.stringify(zlib.deflateSync(JSON.stringify({ stops: S[k].map((s) => s[0]), line: e, at: r.i }), { level: 9 }).toString('base64'))}`; });
+fs.writeFileSync(process.argv[2], '{\n' + rows.join(',\n') + '\n}\n'); console.log(rows.length, (fs.statSync(process.argv[2]).size / 1e6).toFixed(2), 'MB');

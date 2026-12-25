@@ -16,6 +16,12 @@ GET /api/routes/{service_no}/shape
   202 {"pending": true}   first request: computing in the background; the
                           app keeps its straight-line path and asks again.
 
+Since 2026-12-25 the ways of all services come ready-made with the code
+(route_lines.json, made by scripts/route-lines): laid over the roads, bus lanes
+and bus-only roads of OpenStreetMap, in the left lane, corners rounded the way a
+bus takes them. OSRM is only asked when LTA has changed a service's stops since
+that file was made.
+
 Being polite to the free OSRM server: one request at a time, ≥ 1.1 s apart,
 computed only for services people actually open, and cached forever.
 
@@ -25,10 +31,13 @@ bus-only road the car profile can't take) fall back to a straight segment.
 """
 
 import asyncio
+import base64
 import json
 import logging
 import math
 import time
+import zlib
+from pathlib import Path as FilePath
 
 import httpx
 from fastapi import APIRouter, HTTPException, Path
@@ -172,6 +181,44 @@ def _saved_shape(service_no: str) -> list[dict]:
         db.close()
 
 
+# "service|direction" → packed {stops: [code…], line: [lat, lng steps in millionths of a degree…], at: [index of each stop…]}
+LINES_FILE = FilePath(__file__).with_name("route_lines.json")
+_lines: dict[str, str] | None = None
+
+
+def _ready_lines(service_no: str, by_dir: dict[int, list]) -> list[dict]:
+    """The ready-made ways of a service, or [] if one is missing or no longer fits its stops."""
+    global _lines
+    if _lines is None:
+        try:
+            _lines = json.loads(LINES_FILE.read_text())
+        except (OSError, ValueError) as exc:
+            logger.warning("No ready-made route lines: %s", exc)
+            _lines = {}
+    out = []
+    for d, stops in sorted(by_dir.items()):
+        packed = _lines.get(f"{service_no}|{d}")
+        if not packed:
+            return []
+        way = json.loads(zlib.decompress(base64.b64decode(packed)))
+        if way["stops"] != [code for code, _, _ in stops]:
+            return []
+        lat = lng = 0
+        coords = []
+        for k in range(0, len(way["line"]), 2):
+            lat += way["line"][k]
+            lng += way["line"][k + 1]
+            coords.append([lat / 1e6, lng / 1e6])
+        out.append({"direction": d, "coords": coords, "stop_index": way["at"]})
+    return out
+
+
+def _shape_now(service_no: str) -> tuple[list[dict], bool]:
+    """What there is for a service right now, and whether LTA knows it at all."""
+    by_dir = _stops_for(service_no)
+    return _ready_lines(service_no, by_dir) or _saved_shape(service_no), bool(by_dir)
+
+
 # The DB parts below run in worker threads so they never hold up the event loop.
 async def _compute(service_no: str) -> None:
     by_dir = await asyncio.to_thread(_stops_for, service_no)
@@ -216,10 +263,10 @@ def _enqueue(svc: str) -> None:
 @router.get("/routes/{service_no}/shape")
 async def route_shape(service_no: str = Path(..., max_length=8, pattern=r"^[0-9A-Za-z]{1,8}$")):
     svc = service_no.upper()
-    directions = await asyncio.to_thread(_saved_shape, svc)
+    directions, known = await asyncio.to_thread(_shape_now, svc)
     if directions:
         return {"service_no": svc, "directions": directions}
-    if not await asyncio.to_thread(_stops_for, svc):
+    if not known:
         raise HTTPException(status_code=404, detail="Unknown service")
     _enqueue(svc)
     return JSONResponse(status_code=202, content={"pending": True})
