@@ -15,7 +15,6 @@ DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./bus_data.db")
 GOOGLE_CLIENT_ID: str = os.getenv("GOOGLE_CLIENT_ID", "")
 
 COLLECTION_INTERVAL_MINUTES: int = int(os.getenv("COLLECTION_INTERVAL_MINUTES", "5"))
-MODEL_RETRAIN_INTERVAL_HOURS: float = float(os.getenv("MODEL_RETRAIN_INTERVAL_HOURS", "0.5"))
 
 # Extra stops sampled per collection cycle from the FULL stop directory
 # (rotating cursor). Snapshot-only, no ground-truth tracking. 0 disables.
@@ -30,4 +29,4 @@ DEFAULT_MONITORED_STOPS: list[str] = [
     if s.strip()
 ]
 
-MODEL_PATH: str = os.path.join(os.path.dirname(__file__), "..", "models", "delay_model.joblib")
+MODEL_PATH: str = os.path.join(os.path.dirname(__file__), "..", "models", "delay_model_3.joblib")

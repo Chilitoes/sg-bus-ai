@@ -15,30 +15,23 @@ LTA API estimate  +  model_adjustment  =  AI predicted arrival
 The model predicts *how many seconds* the next bus will arrive earlier (−) or
 later (+) than the API claims, based on:
 
-| Feature | Why |
+| Input | Why |
 |---|---|
-| `hour_sin / hour_cos` | Cyclical time-of-day (midnight wraps to 1 am) |
-| `dow_sin / dow_cos` | Cyclical day-of-week |
-| `is_peak` | Mon–Fri 7–9 am or 5–7 pm flag |
-| `is_weekend` | Sat/Sun flag |
-| `load_code` | Bus crowding level (SEA/SDA/LSD) |
-| `type_code` | Single-deck / double-deck / bendy |
-| `wait_min` | Minutes until the current estimate (slip grows with distance) |
-| `svc_cat` / `stop_cat` | Service and stop as categories |
+| minute, weekday, kind of day | rush hour, Saturdays, Sundays and public holidays |
+| crowding, bus type | full and longer buses are slower at stops |
+| minutes until LTA's time | the further away, the more it still moves |
+| gap to the bus ahead and behind | bunched buses catch up, gaps grow |
+| usual pattern | how far LTA's time is from this service's real arrivals here on up to ten earlier days of the same kind |
+| service, stop | as categories |
 
-**Ground-truth derivation** — the background collector re-finds each bus
-across polls by tolerance (estimate within 4 min, seen within ~5 min), and
-re-polls monitored stops every minute while a tracked bus is under 5 min away.
-When a bus disappears *after it was due*, its last estimate is taken as the
-actual arrival and every snapshot of it is labelled with
-`residual = actual − estimate` (`label_v = 2`). Buses that vanish while still
-far away are not counted as arrivals.
+**What counts as arrived**: LTA doesn't publish arrivals. The collector re-reads monitored stops every minute while a bus is
+under 5 minutes away; its last time before it leaves the list counts as the arrival. Training (`backend/delay_training.py`)
+follows each bus from reading to reading and carries that time back to all of them. Times on a whole minute are timetable
+times of buses that haven't set off: never corrected and never scored.
 
-**Only when it helps** — the model trains on real labels only (no synthetic
-bootstrap) and is validated on the most recent days it did not train on. The
-adjustment is applied only in the wait bands where it beat raw LTA there by
-2%+; elsewhere, and until there are 2 000 labels, the app shows LTA as-is.
-`GET /api/model/status` reports the per-band comparison.
+**Only when it helps**: trained every night in its own process, scored on the most recent six days, which it had not seen, and
+used only in the wait bands where it beat LTA's own time by 2 % or more. Otherwise the app shows LTA's time as it is.
+Libraries: Python 3.14 needs NumPy 2.3 or newer. With 1.26 a calculation could overwrite its own input.
 
 ---
 
@@ -49,7 +42,8 @@ bus-ai-project/
 ├── backend/
 │   ├── main.py            FastAPI app; startup + static file serving
 │   ├── api_routes.py      /api/* endpoints
-│   ├── ml_model.py        HistGradientBoostingRegressor wrapper
+│   ├── ml_model.py        Loads and applies the prediction model
+│   ├── delay_training.py  Trains it (nightly, own process)
 │   ├── data_collector.py  Async background LTA API poller
 │   ├── database.py        SQLAlchemy models + session helpers
 │   └── config.py          Env-var configuration
@@ -118,7 +112,6 @@ The app will:
 | `LTA_API_KEY` | *(required)* | Your LTA Datamall account key |
 | `DATABASE_URL` | `sqlite:///./bus_data.db` | SQLAlchemy DB URL |
 | `COLLECTION_INTERVAL_MINUTES` | `5` | How often to poll LTA API |
-| `MODEL_RETRAIN_INTERVAL_HOURS` | `1` | How often to retrain the model |
 | `MONITORED_STOPS` | `83139,83141,…` | Comma-separated stops to collect data for |
 
 ---

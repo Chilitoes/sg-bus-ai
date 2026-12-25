@@ -42,6 +42,8 @@ charts assume. Raw timestamps remain UTC.
 
 import asyncio
 import logging
+import os
+import sys
 import threading
 import time
 import weakref
@@ -54,7 +56,6 @@ from config import (
     COLLECTION_INTERVAL_MINUTES,
     LTA_API_KEY,
     LTA_ARRIVAL_ENDPOINT,
-    MODEL_RETRAIN_INTERVAL_HOURS,
     ROTATION_BATCH_SIZE,
 )
 from database import BusArrivalRecord, BusStop, BusTracking, MonitoredStop, SessionLocal, collected_stop_clause
@@ -116,6 +117,14 @@ def _parse_dt(iso_str: str | None) -> datetime | None:
         # Normalise to UTC for DB storage
         return dt.astimezone(timezone.utc).replace(tzinfo=None)
     except Exception:
+        return None
+
+
+def _coord(value) -> float | None:
+    """LTA sends 0 (or nothing) when it doesn't know where the bus is."""
+    try:
+        return round(float(value), 6) or None
+    except (TypeError, ValueError):
         return None
 
 
@@ -318,6 +327,9 @@ def persist_arrival_payload(
                         bus_load          = bus.get("Load"),
                         bus_type          = bus.get("Type"),
                         slot              = slot_idx,
+                        lat               = _coord(bus.get("Latitude")),
+                        lng               = _coord(bus.get("Longitude")),
+                        monitored         = bool(bus["Monitored"]) if "Monitored" in bus else None,
                     ))
                     saved += 1
 
@@ -528,6 +540,57 @@ def _prune_old_data() -> None:
         db.close()
 
 
+# ── Training ──────────────────────────────────────────────────────────────────
+
+# At night, once the last buses are in. If the server was off then: as soon as the model is this old.
+_TRAIN_HOURS = range(2, 5)
+_TRAIN_AGE_H = 18
+_TRAIN_LATE_H = 40
+_TRAIN_RETRY_H = 3
+_TRAIN_LIMIT_S = 1800
+_training: asyncio.Task | None = None
+_last_training = float("-inf")
+
+
+async def run_training() -> None:
+    """delay_training.py in its own process, at the lowest priority, so nobody using the app waits for it."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    proc = await asyncio.create_subprocess_exec(
+        "nice", "-n", "19", sys.executable, os.path.join(here, "delay_training.py"),
+        cwd=here, env={**os.environ, "OMP_NUM_THREADS": "4"})
+    try:
+        code = await asyncio.wait_for(proc.wait(), _TRAIN_LIMIT_S)
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+        raise
+    if code:
+        raise RuntimeError(f"training ended with code {code}")
+    await asyncio.to_thread(global_model.reload_if_changed)
+
+
+async def _train_and_log() -> None:
+    try:
+        await run_training()
+    except Exception:
+        logger.exception("Training failed; the model there is stays in use")
+
+
+async def _keep_model_fresh() -> None:
+    """Take over a newly trained model, and start tonight's training when it is due."""
+    global _training, _last_training
+    await asyncio.to_thread(global_model.reload_if_changed)
+    if _training is not None and not _training.done():
+        return
+    age, hour = global_model.age_hours(), datetime.now(_SGT).hour
+    if not ((hour in _TRAIN_HOURS and age > _TRAIN_AGE_H) or age > _TRAIN_LATE_H):
+        return
+    if time.monotonic() - _last_training < _TRAIN_RETRY_H * 3600:
+        return
+    _last_training = time.monotonic()
+    _training = asyncio.create_task(_train_and_log())
+
+
 # ── Main loop ─────────────────────────────────────────────────────────────────
 
 def _cycle_stops() -> tuple[list[str], list[str]]:
@@ -545,21 +608,19 @@ def _cycle_stops() -> tuple[list[str], list[str]]:
 async def start_data_collection() -> None:
     """
     Infinite async loop.  Runs every COLLECTION_INTERVAL_MINUTES minutes.
-    Also triggers model retraining every MODEL_RETRAIN_INTERVAL_HOURS hours
-    and a daily data prune.
+    Also starts the nightly training of the prediction model and a daily data prune.
     """
     interval_sec  = COLLECTION_INTERVAL_MINUTES * 60
-    retrain_every = MODEL_RETRAIN_INTERVAL_HOURS * 3600
-    last_retrain  = 0.0
     last_prune    = 0.0
 
     logger.info(
-        "Data collector started  interval=%dm  rotation_batch=%d  retrain every %sh",
-        COLLECTION_INTERVAL_MINUTES, ROTATION_BATCH_SIZE, MODEL_RETRAIN_INTERVAL_HOURS,
+        "Data collector started  interval=%dm  rotation_batch=%d",
+        COLLECTION_INTERVAL_MINUTES, ROTATION_BATCH_SIZE,
     )
 
     async with httpx.AsyncClient() as client:
         while True:
+            await _keep_model_fresh()
             if not _is_service_hours():
                 sgt_hour = datetime.now(_SGT).hour
                 logger.info("Outside service hours (SGT %02d:xx) — skipping collection", sgt_hour)
@@ -587,18 +648,6 @@ async def start_data_collection() -> None:
                     )
             except Exception:
                 logger.exception("Collection cycle failed; retrying next interval")
-
-            # Periodic model retraining
-            elapsed = time.monotonic() - last_retrain
-            if elapsed >= retrain_every:
-                last_retrain = time.monotonic()  # always advance so failures don't cause infinite retries
-                logger.info("Triggering scheduled model retrain")
-                try:
-                    # Training fits a 200-estimator GBR on ~35k rows — seconds of
-                    # CPU. Off the event loop so API requests don't stall.
-                    await asyncio.to_thread(global_model.retrain_from_db)
-                except Exception as exc:
-                    logger.exception("Model retrain failed: %s", exc)
 
             # Daily prune
             if time.monotonic() - last_prune >= 24 * 3600:

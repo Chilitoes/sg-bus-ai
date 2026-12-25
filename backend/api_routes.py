@@ -64,7 +64,7 @@ from sqlalchemy.orm import Session
 import checkpoint_scorer
 from auth_routes import _client_ip, get_current_user, get_optional_user, require_admin
 from config import LTA_API_KEY, LTA_ARRIVAL_ENDPOINT, LTA_BASE_URL, DATABASE_URL
-from data_collector import persist_visitor_payload
+from data_collector import persist_visitor_payload, run_training
 from fastapi.responses import Response
 from stop_search_rank import rank_stops
 from database import BusArrivalRecord, BusRoute, BusStop, BusTracking, DailyActivity, Feedback, MonitoredStop, SavedJourney, SessionLocal, SystemNotification, User, UserFavourite, UserSession, collected_stop_clause, get_db, get_db_connected, token_hash
@@ -321,6 +321,30 @@ async def _stop_extras(stop_code: str, now: datetime) -> tuple[dict[str, dict], 
         return (cached[1] if cached else {}), (coords or (None, None))
 
 
+def _adjustments(stop_code: str, services: list[dict], now: datetime) -> dict[tuple[str, int], float]:
+    """(service, slot) -> seconds to add to LTA's time, for every bus in one LTA answer."""
+    buses = []
+    for svc in services:
+        for slot, key in enumerate(("NextBus", "NextBus2", "NextBus3"), start=1):
+            bus = svc.get(key) or {}
+            estimated = _parse_lta_dt(bus.get("EstimatedArrival"))
+            if estimated is None or estimated < now - timedelta(seconds=90):
+                continue
+            buses.append({"service_no": svc.get("ServiceNo", ""), "slot": slot, "estimated": estimated, "load": bus.get("Load"),
+                          "type": bus.get("Type"), "monitored": bool(bus.get("Monitored", 0))})
+    adj = global_model.predict_stop(stop_code, now, buses)
+    return {(b["service_no"], b["slot"]): a for b, a in zip(buses, adj)}
+
+
+def _adjustment_for(stop_code: str, svc: dict, now: datetime, estimated: datetime) -> float:
+    """The adjustment for the bus of one service that LTA expects at *estimated*."""
+    adj = _adjustments(stop_code, [svc], now)
+    for slot, key in enumerate(("NextBus", "NextBus2", "NextBus3"), start=1):
+        if _parse_lta_dt((svc.get(key) or {}).get("EstimatedArrival")) == estimated:
+            return adj.get((svc.get("ServiceNo", ""), slot), 0.0)
+    return 0.0
+
+
 @router.get("/arrivals/{stop_code}")
 async def get_arrivals(
     background_tasks: BackgroundTasks,
@@ -362,7 +386,6 @@ async def get_arrivals(
     data, is_fresh = await _call_lta(stop_code)
     services = data.get("Services", [])
     now      = datetime.utcnow()
-    sgt      = now + timedelta(hours=8)  # model features use Singapore time
 
     # Passive collection: every *fresh* visitor query doubles as a training
     # snapshot, at zero extra LTA API cost. Cache hits are the same snapshot we
@@ -374,6 +397,9 @@ async def get_arrivals(
     # Per-service reliability from 30 days of collected ground truth at this
     # stop, and the stop's coordinates: never waited on for long (_stop_extras).
     reliability, (stop_lat, stop_lng) = await _stop_extras(stop_code, now)
+
+    # One call for the whole stop: the model compares each bus with the one ahead and behind.
+    adjust = _adjustments(stop_code, services, now)
 
     result_services = []
     for svc in services:
@@ -388,34 +414,7 @@ async def get_arrivals(
 
             load     = bus.get("Load", "SEA")
             bus_type = bus.get("Type", "SD")
-
-            # How far out this bus is. Passed into the model as a feature: the
-            # target is residual slip, which accrues over the journey still
-            # ahead, so distance is the strongest predictor of how much
-            # correction is left to apply.
-            wait_sec = (estimated - now).total_seconds()
-
-            # AI prediction — the residual slip still expected from here.
-            adjustment_sec = global_model.predict(
-                hour        = sgt.hour,
-                day_of_week = sgt.weekday(),
-                bus_load    = load,
-                bus_type    = bus_type,
-                service_no  = service_no,
-                stop_code   = stop_code,
-                wait_sec    = wait_sec,
-            )
-
-            # The old hand-rolled taper here (×0.25 under 2 min, ×0.6 under
-            # 5 min) was a workaround for the model not knowing the distance.
-            # It's now learned from data, so only the hard physical bound
-            # remains: a correction can't pull arrival more than halfway back
-            # toward now.
-            if wait_sec > 0:
-                adjustment_sec = max(-0.5 * wait_sec, adjustment_sec)
-            else:
-                adjustment_sec = 0.0
-
+            adjustment_sec = adjust.get((service_no, slot_idx), 0.0)
             ai_arrival = estimated + timedelta(seconds=adjustment_sec)
 
             buses.append({
@@ -456,89 +455,6 @@ async def get_arrivals(
 
 
 # ── Statistics ────────────────────────────────────────────────
-
-# Per-stop accuracy is derived from historical data + the current model. It's
-# expensive (one model inference per sampled row) and barely changes between
-# requests, so memoise it with a short TTL instead of recomputing on every
-# /stats hit. The model retrains at most twice an hour, so a 5-min staleness is
-# invisible.
-_ACC_CACHE: dict[str, tuple[float, dict | None]] = {}
-_ACC_CACHE_TTL = 300.0
-_ACC_SAMPLE_CAP = 600  # statistically ample for a percentage; was 2000
-
-
-def _stop_accuracy(stop_code: str, base_q) -> dict | None:
-    """Retroactively apply the current model to recent labelled rows for a stop
-    and compare ±60 s accuracy against the raw LTA estimate. Cached per stop."""
-    now = _time.monotonic()
-    hit = _ACC_CACHE.get(stop_code)
-    if hit is not None and now - hit[0] < _ACC_CACHE_TTL:
-        return hit[1]
-
-    accuracy = None
-    try:
-        labeled_rows = (
-            base_q
-            .with_entities(
-                BusArrivalRecord.bus_service,
-                BusArrivalRecord.bus_stop_code,
-                BusArrivalRecord.hour_of_day,
-                BusArrivalRecord.day_of_week,
-                BusArrivalRecord.bus_load,
-                BusArrivalRecord.bus_type,
-                BusArrivalRecord.delay_seconds,
-                BusArrivalRecord.wait_seconds,
-            )
-            .limit(_ACC_SAMPLE_CAP)
-            .all()
-        )
-        if len(labeled_rows) >= 50:
-            # Head-to-head on identical rows. The label `d` is the residual —
-            # how far off the raw LTA estimate turned out to be — so |d| IS the
-            # raw-LTA error and |d - ai_adj| is the error left after the AI's
-            # correction. Reporting both mean errors (not just a hit rate)
-            # makes it obvious whether the adjustment actually earns its place.
-            lta_ok = ai_ok = 0
-            lta_err = ai_err = 0.0
-            for row in labeled_rows:
-                d = row.delay_seconds
-                ai_adj = global_model.predict(
-                    hour=row.hour_of_day,
-                    day_of_week=row.day_of_week,
-                    bus_load=row.bus_load or "SEA",
-                    bus_type=row.bus_type or "SD",
-                    service_no=row.bus_service,
-                    stop_code=row.bus_stop_code,
-                    wait_sec=row.wait_seconds,
-                )
-                lta_err += abs(d)
-                ai_err  += abs(d - ai_adj)
-                if abs(d) <= 60:
-                    lta_ok += 1
-                if abs(d - ai_adj) <= 60:
-                    ai_ok += 1
-            n = len(labeled_rows)
-            lta_mae = lta_err / n
-            ai_mae  = ai_err / n
-            accuracy = {
-                "samples":   n,
-                "lta_pct":   round(lta_ok / n * 100),
-                "ai_pct":    round(ai_ok  / n * 100),
-                "delta_pct": round((ai_ok - lta_ok) / n * 100),
-                "lta_mae_sec": round(lta_mae, 1),
-                "ai_mae_sec":  round(ai_mae, 1),
-                # Positive = the AI is closer to the truth than raw LTA.
-                "mae_improvement_pct": round((lta_mae - ai_mae) / lta_mae * 100, 1) if lta_mae > 0 else 0.0,
-            }
-    except Exception:
-        pass  # accuracy is a bonus, never break stats over it
-
-    _ACC_CACHE[stop_code] = (now, accuracy)
-    if len(_ACC_CACHE) > 800:
-        for k in [k for k, (ts, _) in _ACC_CACHE.items() if now - ts > _ACC_CACHE_TTL]:
-            _ACC_CACHE.pop(k, None)
-    return accuracy
-
 
 # Admin dashboard cache (Data tab: /data, /analytics, /analytics/heatmap).
 # Each one aggregates over the whole, ever-growing arrivals table, which takes
@@ -690,8 +606,8 @@ def get_stats(stop_code: str = Path(..., max_length=10), db: Session = Depends(g
     )
     trend = [{"date": str(r.day), "avg_delay_sec": round(r.avg_delay, 1)} for r in trend_q]
 
-    # ── AI vs LTA accuracy (cached per stop) ────────────────────────────
-    accuracy = _stop_accuracy(stop_code, base_q)
+    # ── AI vs LTA accuracy: from the nightly test on days the model had not seen
+    accuracy = global_model.stop_accuracy(stop_code)
 
     return {
         "bus_stop_code":  stop_code,
@@ -712,11 +628,9 @@ def model_status(admin: User = Depends(require_admin)) -> dict:
 
 @router.post("/model/retrain")
 async def retrain_model(admin: User = Depends(require_admin)) -> dict:
-    """Trigger an immediate model retrain from DB data. Admin only."""
+    """Train now instead of tonight. Admin only."""
     try:
-        # Seconds of CPU — run in a worker thread so this async endpoint
-        # doesn't freeze every other request on the event loop.
-        await asyncio.to_thread(global_model.retrain_from_db)
+        await run_training()
         return {"status": "ok", **global_model.status()}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
@@ -1319,17 +1233,7 @@ async def plan_journey(
                     wait_sec = (chosen_est - board_ref).total_seconds()
                     wait_min = max(0, int(wait_sec / 60))
 
-                    # Distance is a model feature now, so the old manual taper
-                    # (×0.25 / ×0.6) is gone — it's learned from data.
-                    adj = global_model.predict(
-                        hour=sgt.hour, day_of_week=sgt.weekday(),
-                        bus_load=chosen_bus.get("Load", "SEA"),
-                        bus_type=chosen_bus.get("Type", "SD"),
-                        service_no=svc, stop_code=board,
-                        wait_sec=wait_sec,
-                    )
-                    if wait_sec > 0:
-                        adj = max(-0.5 * wait_sec, adj)
+                    adj = _adjustment_for(board, sv, now, chosen_est)
                     ai_adj_sec = round(adj)
 
                     lta_arrival     = chosen_est.isoformat()
@@ -1653,15 +1557,7 @@ async def plan_multimodal(
                 if chosen_e:
                     ws = (chosen_e - board_ref).total_seconds()
                     wait_min = max(0, int(ws / 60))
-                    # Distance is a model feature now — no manual taper needed.
-                    adj = global_model.predict(
-                        hour=sgt.hour, day_of_week=sgt.weekday(),
-                        bus_load=chosen_b.get("Load", "SEA"),
-                        bus_type=chosen_b.get("Type", "SD"),
-                        service_no=svc, stop_code=board,
-                        wait_sec=ws,
-                    )
-                    if ws > 0: adj = max(-0.5 * ws, adj)
+                    adj = _adjustment_for(board, sv, now, chosen_e)
                     ai_adj = round(adj)
                     lta_arr     = chosen_e.isoformat()
                     lta_arr_sgt = _sgt_iso(chosen_e)

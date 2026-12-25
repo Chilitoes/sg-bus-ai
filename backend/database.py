@@ -114,6 +114,11 @@ class BusArrivalRecord(Base):
     # its exact estimate minute and so mistook most estimate jumps for an
     # arrival; the model trains on version 2 only.
     label_v = Column(Integer, nullable=True)
+    # Where the bus was, and whether LTA tracked it (False: timetable time).
+    # Collected from 2026-12-26 on, to test better predictions.
+    lat       = Column(Float, nullable=True)
+    lng       = Column(Float, nullable=True)
+    monitored = Column(Boolean, nullable=True)
 
 
 class BusTracking(Base):
@@ -549,6 +554,18 @@ def _migrate_label_version_column() -> None:
             conn.execute(text("ALTER TABLE bus_arrival_records ADD COLUMN label_v INTEGER"))
 
 
+def _migrate_bus_position_columns() -> None:
+    """Add lat, lng and monitored to a pre-existing bus_arrival_records table (instant: no rows are rewritten)."""
+    insp = inspect(engine)
+    if "bus_arrival_records" not in insp.get_table_names():
+        return
+    have = {c["name"] for c in insp.get_columns("bus_arrival_records")}
+    with engine.begin() as conn:
+        for name, ddl in (("lat", "FLOAT"), ("lng", "FLOAT"), ("monitored", "BOOLEAN")):
+            if name not in have:
+                conn.execute(text(f"ALTER TABLE bus_arrival_records ADD COLUMN {name} {ddl}"))
+
+
 def _migrate_arrival_indexes() -> None:
     """Composite / partial indexes for the hot bus_arrival_records read paths.
 
@@ -642,6 +659,7 @@ def init_db(seed_stops: list[str] | None = None) -> None:
     _migrate_notification_popup_column()
     _migrate_admin_column()
     _migrate_label_version_column()
+    _migrate_bus_position_columns()
     _migrate_arrival_indexes()
     _migrate_monitored_pinned()
     _migrate_push_client_ip()

@@ -5,7 +5,7 @@ Startup sequence
 ----------------
 1. Create all DB tables (idempotent).
 2. Seed monitored stops from MONITORED_STOPS env var.
-3. Load the ML model (or train from scratch if none saved yet).
+3. Load the prediction model (trained nightly by delay_training.py).
 4. Launch the background data-collection loop as an asyncio task.
 5. Launch the checkpoint traffic scorer (checkpoint_scorer.py), every 5 min.
 
@@ -76,8 +76,7 @@ async def lifespan(app: FastAPI):
 
     seed_release_notes()
 
-    logger.info("Loading / training ML model …")
-    model.load_or_train()
+    model.reload_if_changed()     # none yet: LTA's own times, until the collector's first training is done
 
     logger.info("Syncing bus stop directory from LTA …")
     try:

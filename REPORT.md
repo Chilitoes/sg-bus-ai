@@ -42,7 +42,7 @@ The system addresses a core limitation of the LTA API: its estimates become less
 │   POST /api/monitor/{stop}     ←── Add stop to collector       │
 │                                                                 │
 │   ml_model.py            data_collector.py                     │
-│   GradientBoosting ───►  asyncio loop (every 5 min)           │
+│   Prediction model ──►  asyncio loop (every 5 min)           │
 │   predict(features)      poll LTA → save records               │
 │                          track buses → derive delay            │
 └─────────────┬───────────────────────┬───────────────────────────┘
@@ -77,7 +77,7 @@ GET /api/arrivals/{stop_code}
          │   Returns: ServiceNo, EstimatedArrival, Load, Type (per slot)
          │
          ├─► For each bus slot:
-         │     adjustment = model.predict(hour, dow, load, type, service, stop)
+         │     adjustments = model.predict_stop(stop, now, buses)
          │     ai_arrival = lta_estimated_arrival + adjustment
          │
          └─► JSON response → frontend renders cards + countdown timer
@@ -99,88 +99,27 @@ For each monitored stop:
                                back-fill BusArrivalRecord.delay_seconds
 ```
 
-### 3.3 Model Retraining
+### 3.3 Model Training
 
-Every hour (or on demand via `POST /api/model/retrain`):
-
-```
-1. Pull all BusArrivalRecord rows where delay_seconds IS NOT NULL
-2. Combine with 5,000 synthetic bootstrap rows (3× real data weight)
-3. Fit GradientBoostingRegressor on 8 features
-4. Evaluate MAE on 15% validation split
-5. Save model to models/delay_model.joblib
-```
+Every night between 02:00 and 05:00 (or on demand via `POST /api/model/retrain`) `data_collector.py` starts
+`delay_training.py` as its own low-priority process. It writes `models/delay_model_3.joblib`, which the app picks up
+without a restart. A failed run leaves the previous model in use.
 
 ---
 
 ## 4. Machine Learning Model
 
-### 4.1 Algorithm
+Inputs, training labels and the rules for when a correction is used: see "How the AI prediction works" in `README.md`.
 
-**Gradient Boosting Regressor** (scikit-learn `GradientBoostingRegressor`)
-
-| Hyperparameter | Value | Reason |
-|---|---|---|
-| `n_estimators` | 200 | Enough trees for tabular data without overfitting |
-| `max_depth` | 4 | Limits complexity; avoids memorising noise |
-| `learning_rate` | 0.05 | Low rate + more trees = better generalisation |
-| `subsample` | 0.8 | Stochastic sampling reduces variance |
-
-A `StandardScaler` is applied before the regressor (Pipeline) to normalise feature scales.
-
-### 4.2 Features
-
-| Feature | Encoding | Why |
-|---|---|---|
-| `hour_sin`, `hour_cos` | Cyclical (sin/cos of hour/24·2π) | Midnight wraps to 1 am naturally |
-| `dow_sin`, `dow_cos` | Cyclical (day/7·2π) | Monday wraps to Sunday naturally |
-| `is_peak` | Binary 0/1 | Mon–Fri 7–9 am and 5–7 pm flag |
-| `is_weekend` | Binary 0/1 | Weekend vs weekday behaviour differs significantly |
-| `load_code` | Ordinal (SEA=0, SDA=1, LSD=2) | Crowded buses tend to dwell longer at stops |
-| `type_code` | Ordinal (SD=0, DD=1, BD=2) | Bus type affects boarding speed |
-| `service_hash` | `hash(service_no) % 1000` | Stable numeric route proxy |
-| `stop_hash` | `hash(stop_code) % 1000` | Stable numeric stop proxy |
-
-**Why cyclical encoding?** If we used raw hour (0–23), the model would treat 23 and 0 as far apart. With sin/cos encoding, 23:00 and 00:00 are adjacent in feature space — essential for correct late-night modelling.
-
-### 4.3 Target Variable
-
-`delay_seconds` — the number of seconds the bus arrived later (positive) or earlier (negative) than the LTA API's first estimate.
-
-Derived by tracking the same bus across API polls:
-- `first_estimate`: what LTA said when the bus was first detected
-- `last_estimate`: the final estimate before the bus disappeared (i.e., arrived)
-- `delay = last_estimate − first_estimate`
-
-### 4.4 Bootstrap Strategy
-
-On day one there is no historical data. The model is pre-trained on **5,000 synthetic rows** encoding realistic Singapore delay patterns:
-
-| Condition | Mean delay | Std dev |
-|---|---|---|
-| Weekday peak (7–9, 17–19) | +150 s | 90 s |
-| Weekday off-peak | +40 s | 60 s |
-| Weekend | +20 s | 50 s |
-| Late night (22:00–06:00) | +10 s | 30 s |
-
-As real data accumulates, it is given **3× weight** relative to synthetic data, so the model progressively shifts toward actual observed patterns.
-
-### 4.5 Model Performance
-
-| Stage | Expected MAE |
-|---|---|
-| Bootstrap only (day 1) | ~45–55 s |
-| 1 week of data (~2,000 real rows) | ~35–45 s |
-| 1 month of data (~10,000 real rows) | ~20–35 s |
-
-*MAE = mean absolute error on a 15% held-out validation set.*
+Test on three separate weeks of December 2026, each predicted by a model that had only seen earlier days (buses LTA tracks,
+mean error): LTA's own time 104 s, the previous model 98 s, this one 92 s.
 
 ---
 
 ## 5. Backend Components
 
 ### `config.py`
-Reads all configuration from environment variables via `python-dotenv`. Key variables: `LTA_API_KEY`, `DATABASE_URL`, `COLLECTION_INTERVAL_MINUTES`, `MODEL_RETRAIN_INTERVAL_HOURS`, `MONITORED_STOPS`.
+Reads all configuration from environment variables via `python-dotenv`. Key variables: `LTA_API_KEY`, `DATABASE_URL`, `COLLECTION_INTERVAL_MINUTES`, `MONITORED_STOPS`.
 
 ### `database.py`
 SQLAlchemy ORM with four tables:
@@ -193,11 +132,11 @@ SQLAlchemy ORM with four tables:
 | `monitored_stops` | Which stops the background collector polls |
 
 ### `ml_model.py`
-`BusDelayModel` class encapsulates the sklearn Pipeline. Key methods:
-- `load_or_train()` — loads saved model or trains from scratch
-- `predict(hour, dow, load, type, service, stop)` → `float` seconds
-- `retrain_from_db()` — pulls real data from SQLite, retrains, saves
-- `status()` → dict with MAE, training rows, last-trained timestamp
+`BusDelayModel` loads the trained file and applies it: `predict_stop(stop_code, now, buses)` returns the seconds to add to
+LTA's time for every bus of one LTA answer, 0 where it has no proven gain. `status()` and `stop_accuracy()` report the test.
+
+### `delay_training.py`
+Reads the recent records, follows each bus to its arrival, tests on the last six days, then trains on everything.
 
 ### `data_collector.py`
 Async `asyncio` loop. For each monitored stop each cycle:
@@ -272,7 +211,7 @@ Interactive Swagger docs: `http://localhost:8000/docs`
 
 **API estimate latency** — The LTA API updates every ~30 seconds. Between updates, estimates may be stale. The AI model cannot correct for information not yet published.
 
-**Cold-start period** — In the first 1–2 weeks, predictions rely heavily on synthetic data. The model may over- or under-predict for specific routes not well-represented in the synthetic baseline.
+**Cold-start period** — Until there are enough recorded arrivals to pass the test, the app shows LTA's own times.
 
 **Coverage** — Only monitored stops accumulate training data. Add high-traffic stops to the monitor list to improve model coverage:
 ```bash
@@ -321,7 +260,7 @@ bus-ai-project/
 ├── backend/
 │   ├── main.py              App entry point, lifespan, static serving
 │   ├── api_routes.py        All /api/* endpoints
-│   ├── ml_model.py          BusDelayModel (GBR wrapper)
+│   ├── ml_model.py          BusDelayModel (loads and applies the model)
 │   ├── data_collector.py    Async LTA polling loop
 │   ├── database.py          SQLAlchemy models + session helpers
 │   └── config.py            Env-var configuration
